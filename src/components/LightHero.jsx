@@ -1,0 +1,550 @@
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { loadTune } from '../lib/tune';
+import { useScroll, useReducedMotion } from 'framer-motion';
+import {
+  generateThread,
+  buildTimeMap,
+  timeAtLength,
+  lengthAtTime,
+  createNoise,
+  mulberry32,
+  pointAt,
+  nearestLength,
+} from '../lib/threadGeometry';
+
+const NAME = ['Abraham', 'Díaz'];
+
+const clamp01 = (v) => Math.min(Math.max(v, 0), 1);
+const smoothstep = (f) => f * f * (3 - 2 * f);
+
+// Parámetros para ajustar la sensación del prototipo
+const CONFIG = {
+  scrollScreens: 2.5,   // altura de la sección en pantallas: cuánto scroll cuesta recorrer el hilo
+  introDelay: 1000,     // ms de oscuridad antes de que aparezca el hilo
+  introDuration: 4500,  // ms que tarda el hilo en llegar a su punto de reposo
+  restLetter: 4,        // índice de la letra donde descansa la cabeza tras la intro (4 = segunda "a")
+  // Estela del haz: mide lo recorrido en los últimos `tailTime` segundos, dentro de [tailMin, tailMax]
+  tailTime: 0.65,
+  tailMin: 1.2,         // en múltiplos del tamaño de fuente: estela en reposo
+  tailMax: 4.5,         // en múltiplos del tamaño de fuente: estela a máxima velocidad
+  // Iluminación: el brillo de cada letra depende solo de su distancia en píxeles a la
+  // cabeza del haz (el punto 0). Radios en múltiplos del tamaño de fuente para que se
+  // vea igual en móvil y escritorio (1 letra de separación ≈ 0,58).
+  lightInner: 0.49,     // dentro de este radio la letra recibe luz plena
+  lightReach: 1.5,      // a partir de este radio no llega luz
+  lightFalloff: 2,      // forma de la caída entre ambos radios (más alto = se apaga antes)
+  flickerLetters: 0.5,  // cuánto del parpadeo del haz llega a las letras (0–1), igual para todas
+  // Memoria: al alejarse la luz, la letra aguanta `hold` s y luego se apaga en `fadeOut` s
+  // hasta la brasa. En reposo todo converge (~5 s) al brillo que marca la distancia
+  hold: 3,              // segundos que la letra mantiene su brillo cuando la luz se aleja
+  fadeOut: 2.35,        // segundos que dura el apagado completo tras la retención (curva suave)
+  residual: 0.2,        // brasa permanente (0–1) en letras ya descubiertas; 0 = vuelven a la oscuridad
+  follow: 4.7,          // suavizado de la cabeza respecto al scroll (más alto = más inmediato)
+  linger: 2.5,          // cuánto se demora la luz al pasar por el nombre (0 = velocidad uniforme)
+  flicker: 0.45,        // profundidad del parpadeo de la luz (0 = luz estable)
+};
+
+// Semilla del recorrido: aleatoria en cada visita, o fija con ?seed=123 en la URL
+function initialSeed() {
+  const fromUrl = Number(new URLSearchParams(window.location.search).get('seed'));
+  const seed = Number.isInteger(fromUrl) && fromUrl > 0 ? fromUrl : Math.floor(Math.random() * 1e9) + 1;
+  if (import.meta.env.DEV) {
+    console.info(`[hilo] seed=${seed} · añade ?seed=${seed} a la URL para repetir este recorrido`);
+  }
+  return seed;
+}
+
+// Parpadeo de filamento: casi siempre estable, con caídas irregulares y un leve zumbido
+function flickerAt(noise, t) {
+  const dip = smoothstep(clamp01((noise(t * 0.9) - 0.3) / 0.5));
+  const buzz = noise(t * 11 + 50) * 0.5 + 0.5;
+  return clamp01(1 - CONFIG.flicker * dip * (0.6 + 0.4 * buzz) - 0.04 * buzz);
+}
+
+// Una sola luz ámbar: la energía (0–1) solo cambia luminosidad y saturación
+// en OKLCH, el tono se mantiene fijo para que nada derive hacia el blanco.
+// Sin luz la letra no existe (transparente): solo la luz la descubre.
+const LIGHT = {
+  hue: 62,                      // 55 = más rojizo · 70 = más dorado
+  ember: { l: 0.4, c: 0.065 },  // primer brillo al recibir algo de luz: brasa tenue
+  lit: { l: 0.79, c: 0.135 },   // letra con luz plena: ámbar cálido
+  curve: 1,                     // la forma de la caída ya la define lightFalloff; 1 = brillo tal cual
+  reveal: 1,                    // brillo a partir del cual la letra es opaca (1 = la opacidad acompaña al brillo)
+};
+
+function lightColor(e) {
+  const t = e ** LIGHT.curve;
+  const l = LIGHT.ember.l + (LIGHT.lit.l - LIGHT.ember.l) * t;
+  const c = LIGHT.ember.c + (LIGHT.lit.c - LIGHT.ember.c) * t;
+  const alpha = smoothstep(clamp01(e / LIGHT.reveal));
+  return `oklch(${l.toFixed(3)} ${c.toFixed(3)} ${LIGHT.hue} / ${alpha.toFixed(3)})`;
+}
+
+// Panel de afinado: siempre visible en desarrollo, nunca en producción. Los valores
+// guardados se aplican antes del primer render para que la intro ya los use.
+const TUNE = import.meta.env.DEV;
+const TUNE_DEFAULTS = TUNE ? loadTune({ CONFIG, LIGHT }) : null;
+const TunePanel = TUNE ? lazy(() => import('./TunePanel.jsx')) : null;
+
+function setSeedParam(seed) {
+  const url = new URL(window.location.href);
+  url.searchParams.set('seed', seed);
+  window.history.replaceState(null, '', url);
+}
+
+const LIT_COLOR = lightColor(1);
+
+// Estela y halo del haz: tramos cortos que pierden opacidad y grosor según una
+// curva continua, para que se perciba como un degradado afilado sin escalones.
+const TAIL = { segments: 40, length: 1, opacity: 0.95, power: 1.6, width: [2.6, 0.4] };
+const GLOW = { segments: 14, length: 0.6, opacity: 0.5, power: 2, width: [11, 3] };
+
+const segmentOpacity = (cfg, i) => cfg.opacity * (1 - (i + 0.5) / cfg.segments) ** cfg.power;
+const segmentWidth = (cfg, i) => cfg.width[0] + (cfg.width[1] - cfg.width[0]) * ((i + 0.5) / cfg.segments);
+
+const GRAIN = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")`;
+
+// Curva suave: velocidad pico ~1,6× la media (la cúbica llegaba a 3× y daba sensación de latigazo)
+const easeInOutSine = (t) => -(Math.cos(Math.PI * t) - 1) / 2;
+function applyLight(el, e) {
+  el.style.color = lightColor(e);
+  el.style.textShadow = e > 0.01
+    ? `0 0 ${(4 + e * 20).toFixed(1)}px oklch(0.72 0.17 ${LIGHT.hue} / ${(e * 0.4).toFixed(3)})`
+    : 'none';
+}
+
+// Polilínea del recorrido entre las longitudes a y b, leída de la tabla de puntos
+function subpath(lut, a, b) {
+  const from = Math.max(0, a);
+  b = Math.min(b, lut.total);
+  if (b <= from) return '';
+  const p0 = pointAt(lut, from);
+  let d = `M${p0.x.toFixed(1)} ${p0.y.toFixed(1)}`;
+  for (let i = Math.ceil(from / lut.step); i * lut.step < b; i++) {
+    d += `L${lut.xs[i].toFixed(1)} ${lut.ys[i].toFixed(1)}`;
+  }
+  const p1 = pointAt(lut, b);
+  return `${d}L${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
+}
+
+// Reparte la estela entre los segmentos; el 0 es el más cercano a la cabeza.
+// `offset` lleva signo: positivo si el haz avanza (estela por detrás en el recorrido),
+// negativo si retrocede (la estela queda por delante en el recorrido, detrás en el movimiento).
+function drawSegments(segs, lut, head, offset) {
+  const n = segs.length;
+  segs.forEach((el, i) => {
+    const near = head - (i / n) * offset;
+    const far = head - ((i + 1) / n) * offset;
+    el.setAttribute('d', subpath(lut, Math.min(near, far), Math.max(near, far)));
+  });
+}
+
+// Dibuja el haz: solo existe la estela, lo recorrido antes vuelve a la oscuridad
+function drawBeam({ tail, glow }, lut, head, offset) {
+  drawSegments(tail, lut, head, offset * TAIL.length);
+  drawSegments(glow, lut, head, offset * GLOW.length);
+}
+
+export default function LightHero() {
+  const reduced = useReducedMotion();
+  const sectionRef = useRef(null);
+  const stageRef = useRef(null);
+  const svgRef = useRef(null);
+  const titleRef = useRef(null);
+  const hintRef = useRef(null);
+  const ambientRef = useRef(null);
+  const els = useRef({ tail: [], glow: [] });
+  const geomRef = useRef(null);
+  const lettersRef = useRef([]);
+  const headRef = useRef(0);
+  const tailRef = useRef(0); // longitud con signo de la estela
+  const activeRef = useRef(true);
+  const seedRef = useRef(null);
+  const measureRef = useRef(null);
+  const [introDone, setIntroDone] = useState(false);
+
+  const { scrollYProgress } = useScroll({
+    target: sectionRef,
+    offset: ['start start', 'end end'],
+  });
+
+  // Medición: posiciones de las letras → trazado del hilo → tabla de puntos
+  useLayoutEffect(() => {
+    const stage = stageRef.current;
+    const title = titleRef.current;
+
+    const measure = () => {
+      const rect = stage.getBoundingClientRect();
+      const fontSize = parseFloat(getComputedStyle(title).fontSize);
+      const prevLetters = lettersRef.current;
+      let index = 0;
+      const words = [...title.querySelectorAll('[data-word]')].map((word) =>
+        [...word.querySelectorAll('[data-letter]')].map((el) => {
+          const r = el.getBoundingClientRect();
+          const prev = prevLetters[index++];
+          return {
+            el,
+            x: r.left - rect.left + r.width / 2,
+            y: r.top - rect.top + r.height * 0.55,
+            e: prev?.e ?? 0,
+            peak: prev?.peak ?? 0,   // carga máxima alcanzada en la última pasada
+            since: prev?.since ?? 0, // segundos desde que la luz empezó a alejarse
+            visited: prev?.visited ?? false,
+            painted: -1,
+          };
+        })
+      );
+      const letters = words.flat();
+      if (!letters.length) return;
+
+      if (seedRef.current === null) seedRef.current = initialSeed();
+      const seed = seedRef.current;
+      const lut = generateThread(words, { width: rect.width, height: rect.height, fontSize }, seed);
+      svgRef.current.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
+
+      const timeMap = buildTimeMap(lut, letters, fontSize, CONFIG.linger);
+      const rest = letters[Math.min(CONFIG.restLetter, letters.length - 1)];
+      const restLen = nearestLength(lut, rest.x, rest.y);
+      // Primer punto visible del recorrido: la intro arranca ahí para que su aceleración se vea
+      let entryIdx = 0;
+      while (
+        entryIdx < lut.n &&
+        !(lut.xs[entryIdx] >= 0 && lut.xs[entryIdx] <= rect.width && lut.ys[entryIdx] >= 0 && lut.ys[entryIdx] <= rect.height)
+      ) entryIdx++;
+      const entryLen = Math.min(entryIdx * lut.step, restLen);
+      const prev = geomRef.current;
+      // Al redimensionar, conservar el punto del recorrido en tiempo, no en píxeles
+      if (prev) {
+        headRef.current = lengthAtTime(lut, timeMap, timeAtLength(prev.lut, prev.timeMap, headRef.current));
+        tailRef.current *= fontSize / prev.fontSize;
+      }
+      geomRef.current = {
+        lut,
+        timeMap,
+        restLen,
+        restU: timeAtLength(lut, timeMap, restLen),
+        entryLen,
+        entryU: timeAtLength(lut, timeMap, entryLen),
+        fontSize,
+        flickerNoise: prev?.flickerNoise ?? createNoise(mulberry32(seed ^ 0x5bd1e995)),
+      };
+      lettersRef.current = letters;
+
+      // Aplicar el recorte en el mismo frame en que cambia el trazado; si no,
+      // el navegador llega a pintar el hilo completo antes de que arranque el bucle
+      if (!reduced) {
+        drawBeam(els.current, lut, headRef.current, tailRef.current);
+      }
+    };
+
+    measureRef.current = measure;
+    measure();
+    if (!reduced) lettersRef.current.forEach((l) => applyLight(l.el, l.e));
+
+    const ro = new ResizeObserver(measure);
+    ro.observe(stage);
+    document.fonts?.ready.then(measure);
+    return () => ro.disconnect();
+  }, [reduced]);
+
+  // Pausar el bucle cuando la portada no está en pantalla
+  useEffect(() => {
+    const io = new IntersectionObserver(([entry]) => {
+      activeRef.current = entry.isIntersecting;
+    });
+    io.observe(sectionRef.current);
+    return () => io.disconnect();
+  }, []);
+
+  // Bucle de animación: avance del hilo + carga y descarga de luz en las letras
+  useEffect(() => {
+    if (reduced) return;
+    let last = performance.now();
+    let raf;
+    let hintShown = false;
+    // 'intro': la luz cae sola hasta el reposo · 'free': el scroll controla todo el recorrido
+    let mode = null;
+    let introStart = 0;
+    let restS = 0;       // progreso de scroll que equivale al punto de reposo
+    let synced = false;  // el scroll inicial ya se ha aplicado y leído
+
+    const finishIntro = () => {
+      mode = 'free';
+      setIntroDone(true);
+    };
+
+    const paint = (g, head, tail, dt, now, alpha) => {
+      const { lut, fontSize } = g;
+      const headEl = els.current.head;
+
+      drawBeam(els.current, lut, head, tail);
+      svgRef.current.style.opacity = alpha.toFixed(3);
+
+      const hp = pointAt(lut, head);
+      const flicker = flickerAt(g.flickerNoise, now / 1000);
+      const visible = head > 1 ? (flicker * alpha).toFixed(3) : '0';
+      headEl.setAttribute('transform', `translate(${hp.x.toFixed(1)} ${hp.y.toFixed(1)}) scale(${(0.9 + 0.1 * flicker).toFixed(3)})`);
+      headEl.style.opacity = visible;
+      ambientRef.current.style.transform = `translate3d(${hp.x}px, ${hp.y}px, 0) translate(-50%, -50%)`;
+      ambientRef.current.style.opacity = visible;
+
+      const inner = fontSize * CONFIG.lightInner;
+      const reach = fontSize * CONFIG.lightReach;
+      const lit = head > 1 && alpha > 0;
+      // Mismo factor de parpadeo para todas las letras: no altera el orden por distancia
+      const flickerGain = 1 - (1 - flicker) * CONFIG.flickerLetters;
+
+      for (const letter of lettersRef.current) {
+        // Punto 0 = cabeza del haz. Luz plena hasta `inner`, caída suave hasta `reach`
+        const d = Math.hypot(hp.x - letter.x, hp.y - letter.y);
+        const t = clamp01((d - inner) / (reach - inner));
+        const k = lit ? alpha * (1 - smoothstep(t)) ** CONFIG.lightFalloff : 0;
+        if (k >= letter.e) {
+          // Carga: sube rápido hacia la luz que recibe y recuerda el máximo
+          letter.e += (k - letter.e) * (1 - Math.exp(-14 * dt));
+          letter.peak = letter.e;
+          letter.since = 0;
+          if (letter.e > 0.3) letter.visited = true;
+        } else {
+          // Memoria: retiene el máximo y después se apaga en una sola curva suave
+          // de duración fija, que arranca y termina sin saltos
+          letter.since += dt;
+          const floor = letter.visited ? CONFIG.residual : 0;
+          const fade = 1 - smoothstep(clamp01((letter.since - CONFIG.hold) / CONFIG.fadeOut));
+          letter.e = Math.max(k, floor + (letter.peak - floor) * fade);
+        }
+
+        // El parpadeo solo afecta a la luz por encima de la brasa: lo ya descubierto no parpadea
+        const floor = letter.visited ? Math.min(CONFIG.residual, letter.e) : 0;
+        const shown = floor + (letter.e - floor) * flickerGain;
+        if (Math.abs(shown - letter.painted) > 0.004) {
+          applyLight(letter.el, shown);
+          letter.painted = shown;
+        }
+      }
+    };
+
+    const tick = (now) => {
+      raf = requestAnimationFrame(tick);
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      const g = geomRef.current;
+      if (!g || !activeRef.current) return;
+
+      const s = scrollYProgress.get();
+
+      if (mode === null) {
+        const section = sectionRef.current;
+        const range = section.offsetHeight - window.innerHeight;
+        restS = g.restU;
+        if (window.scrollY < 2 && range > 0) {
+          // Colocar el scroll en el punto de reposo: deja recorrido por encima
+          // para que el usuario pueda subir y devolver la luz a la oscuridad
+          window.scrollTo(0, section.offsetTop + restS * range);
+          mode = 'intro';
+          introStart = now;
+          headRef.current = g.entryLen;
+          tailRef.current = 0;
+        } else {
+          // Entrada a mitad de la portada: el haz aparece ya en su sitio, sin recorrer
+          // a toda velocidad el camino desde el principio
+          finishIntro();
+          headRef.current = lengthAtTime(g.lut, g.timeMap, s);
+          tailRef.current = 0;
+        }
+      }
+
+      let target;
+      let alpha = 1;
+      if (mode === 'intro') {
+        if (!synced && Math.abs(s - restS) < 0.005) synced = true;
+        const elapsed = now - introStart - CONFIG.introDelay;
+        const introT = clamp01(elapsed / CONFIG.introDuration);
+        alpha = clamp01(elapsed / 600); // el haz aparece con un fundido, no de golpe
+        const u = g.entryU + easeInOutSine(introT) * (g.restU - g.entryU);
+        target = lengthAtTime(g.lut, g.timeMap, u);
+        // Si el usuario hace scroll durante la intro, toma el control
+        if ((synced && Math.abs(s - restS) > 0.005) || introT >= 1) finishIntro();
+      }
+      if (mode === 'free') target = lengthAtTime(g.lut, g.timeMap, s);
+
+      const prevHead = headRef.current;
+      headRef.current += (target - prevHead) * (1 - Math.exp(-CONFIG.follow * dt));
+
+      // Estela: lo recorrido en los últimos tailTime s, orientada según el sentido del movimiento.
+      // Pasa por cero al cambiar de sentido, así que se recoge y se vuelve a estirar sin saltos.
+      const velocity = dt > 0 ? (headRef.current - prevHead) / dt : 0;
+      const minTail = g.fontSize * CONFIG.tailMin;
+      const maxTail = g.fontSize * CONFIG.tailMax;
+      const prevTail = tailRef.current;
+      const dir = Math.abs(velocity) > 2 ? Math.sign(velocity) : Math.sign(prevTail) || 1;
+      const wanted = dir * Math.min(maxTail, Math.max(minTail, Math.abs(velocity) * CONFIG.tailTime));
+      tailRef.current = prevTail + (wanted - prevTail) * (1 - Math.exp(-5 * dt));
+
+      paint(g, headRef.current, tailRef.current, dt, now, alpha);
+
+      const showHint = mode === 'free' && Math.abs(s - restS) < 0.02;
+      if (showHint !== hintShown) {
+        hintShown = showHint;
+        hintRef.current.style.opacity = showHint ? '1' : '0';
+      }
+    };
+
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [reduced, scrollYProgress]);
+
+  const tuneApi = TUNE && {
+    targets: { CONFIG, LIGHT },
+    defaults: TUNE_DEFAULTS,
+    repaint: () => lettersRef.current.forEach((l) => { l.painted = -1; }),
+    regenerate: () => measureRef.current?.(),
+    setHeight: () => { sectionRef.current.style.height = `${CONFIG.scrollScreens * 100}vh`; },
+    getSeed: () => seedRef.current,
+    newSeed: () => {
+      seedRef.current = Math.floor(Math.random() * 1e9) + 1;
+      setSeedParam(seedRef.current);
+      measureRef.current?.();
+      return seedRef.current;
+    },
+    replayIntro: () => {
+      setSeedParam(seedRef.current);
+      window.location.reload();
+    },
+  };
+
+  return (
+    <section
+      id="hero"
+      ref={sectionRef}
+      className="relative bg-[#111113]"
+      style={{ height: reduced ? '100vh' : `${CONFIG.scrollScreens * 100}vh` }}
+    >
+      <a
+        href="#projects"
+        className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-30 focus:rounded-md focus:bg-[#f6ead6] focus:px-4 focus:py-2 focus:text-[#111113] focus:outline-none focus:ring-2 focus:ring-[#ffb560]"
+      >
+        Saltar a proyectos
+      </a>
+
+      {TunePanel && (
+        <Suspense fallback={null}>
+          <TunePanel api={tuneApi} />
+        </Suspense>
+      )}
+
+      <div
+        ref={stageRef}
+        className="sticky top-0 flex h-screen flex-col items-center justify-center overflow-hidden px-4"
+      >
+        {/* Viñeta: el espacio se hunde hacia los bordes */}
+        <div
+          className="pointer-events-none absolute inset-0"
+          style={{ background: 'radial-gradient(ellipse at 50% 45%, #18171a 0%, #111113 55%, #0b0b0c 100%)' }}
+        />
+
+        {/* Luz ambiental que acompaña a la cabeza del hilo */}
+        {!reduced && (
+          <div
+            ref={ambientRef}
+            className="pointer-events-none absolute left-0 top-0 h-[70vmax] w-[70vmax] rounded-full will-change-transform"
+            style={{ opacity: 0, background: 'radial-gradient(circle, rgba(255,150,60,0.09) 0%, rgba(255,150,60,0.03) 35%, transparent 62%)' }}
+          />
+        )}
+
+        <svg ref={svgRef} className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true">
+          <defs>
+            <radialGradient id="lt-head">
+              <stop offset="0%" stopColor="#ffd9a6" stopOpacity="1" />
+              <stop offset="12%" stopColor="#ffc27a" stopOpacity="0.9" />
+              <stop offset="40%" stopColor="#ff9a3c" stopOpacity="0.22" />
+              <stop offset="100%" stopColor="#ff9a3c" stopOpacity="0" />
+            </radialGradient>
+            {/* Región fija en coordenadas de pantalla: la del grupo cambia cada frame y recortaría el halo */}
+            <filter id="lt-blur" filterUnits="userSpaceOnUse" x="-5%" y="-5%" width="110%" height="110%">
+              <feGaussianBlur stdDeviation="6" />
+            </filter>
+          </defs>
+
+          {!reduced && (
+            <>
+              {/* Un único desenfoque para todo el halo: las uniones entre tramos se funden */}
+              <g filter="url(#lt-blur)" fill="none" stroke="#ff9a3c" strokeLinecap="butt" strokeLinejoin="round">
+                {Array.from({ length: GLOW.segments }, (_, i) => (
+                  <path
+                    key={i}
+                    ref={(el) => { els.current.glow[i] = el; }}
+                    opacity={segmentOpacity(GLOW, i)}
+                    strokeWidth={segmentWidth(GLOW, i)}
+                  />
+                ))}
+              </g>
+              {/* Extremos planos: un extremo redondeado marcaría cada unión como un punto */}
+              <g fill="none" stroke="#ffb560" strokeLinecap="butt" strokeLinejoin="round">
+                {Array.from({ length: TAIL.segments }, (_, i) => (
+                  <path
+                    key={i}
+                    ref={(el) => { els.current.tail[i] = el; }}
+                    opacity={segmentOpacity(TAIL, i)}
+                    strokeWidth={segmentWidth(TAIL, i)}
+                  />
+                ))}
+              </g>
+              <g ref={(el) => { els.current.head = el; }} style={{ opacity: 0 }}>
+                <circle r="34" fill="url(#lt-head)" />
+                <circle r="2.4" fill="#ffd29a" />
+              </g>
+            </>
+          )}
+        </svg>
+
+        <div className="relative z-10 text-center">
+          <h1
+            ref={titleRef}
+            className="font-extralight leading-[1.05] tracking-tight"
+            style={{ fontSize: 'clamp(3.5rem, 11vw, 10rem)', color: LIT_COLOR }}
+          >
+            <span className="sr-only">Abraham Díaz</span>
+            <span aria-hidden="true">
+              {NAME.map((word, w) => (
+                <span key={word}>
+                  <span data-word className="inline-block whitespace-nowrap">
+                    {[...word].map((ch, i) => (
+                      <span key={i} data-letter className="inline-block">
+                        {ch}
+                      </span>
+                    ))}
+                  </span>
+                  {w < NAME.length - 1 && ' '}
+                </span>
+              ))}
+            </span>
+          </h1>
+
+          <p
+            className={`mx-auto mt-8 max-w-md text-balance text-base font-normal leading-relaxed text-[#b7ada0] transition-opacity duration-1000 md:text-lg ${
+              introDone || reduced ? 'opacity-100' : 'opacity-0'
+            }`}
+          >
+            Full Stack Developer. Backend, tooling y sistemas con IA.
+          </p>
+        </div>
+
+        {!reduced && (
+          <p
+            ref={hintRef}
+            className="absolute bottom-10 left-1/2 -translate-x-1/2 whitespace-nowrap text-xs uppercase tracking-[0.3em] text-[#a69d92] opacity-0 transition-opacity duration-700"
+          >
+            Desliza para seguir la luz
+          </p>
+        )}
+
+        {/* Grano: textura industrial apenas perceptible */}
+        <div
+          className="pointer-events-none absolute inset-0 opacity-[0.045]"
+          style={{ backgroundImage: GRAIN }}
+        />
+      </div>
+    </section>
+  );
+}
