@@ -9,6 +9,7 @@ export const TUNE_PARAMS = [
   { group: 'Luz en las letras', label: 'Radio de luz plena', path: 'CONFIG.lightInner', min: 0, max: 1.5, step: 0.01, effect: 'live' },
   { group: 'Luz en las letras', label: 'Alcance de la luz', path: 'CONFIG.lightReach', min: 0.3, max: 4, step: 0.05, effect: 'live' },
   { group: 'Luz en las letras', label: 'Forma de la caída', path: 'CONFIG.lightFalloff', min: 0.3, max: 5, step: 0.1, effect: 'live' },
+  { group: 'Luz en las letras', label: 'Alcance en el subtítulo', path: 'CONFIG.subtitleReach', min: 1, max: 12, step: 0.5, effect: 'geometry' },
   { group: 'Luz en las letras', label: 'Brillo para ser opaca', path: 'LIGHT.reveal', min: 0.02, max: 1, step: 0.01, effect: 'live' },
 
   { group: 'Color', label: 'Tono (55 rojizo · 70 dorado)', path: 'LIGHT.hue', min: 30, max: 90, step: 1, effect: 'live' },

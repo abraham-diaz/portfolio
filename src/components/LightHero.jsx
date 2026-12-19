@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef } from 'react';
 import { loadTune } from '../lib/tune';
 import { useReducedMotion } from 'framer-motion';
 import {
@@ -18,6 +18,20 @@ import {
 } from '../lib/threadGeometry';
 
 const NAME = ['Abraham', 'Díaz'];
+const SUBTITLE = 'Full Stack Developer. Backend, tooling y sistemas con IA.';
+
+const SOCIAL = [
+  {
+    label: 'GitHub',
+    href: 'https://github.com/abraham-diaz',
+    path: 'M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z',
+  },
+  {
+    label: 'LinkedIn',
+    href: 'https://www.linkedin.com/in/abraham-d%C3%ADaz-ahij%C3%B3n',
+    path: 'M19 0h-14c-2.761 0-5 2.239-5 5v14c0 2.761 2.239 5 5 5h14c2.762 0 5-2.239 5-5v-14c0-2.761-2.238-5-5-5zm-11 19h-3v-11h3v11zm-1.5-12.268c-.966 0-1.75-.79-1.75-1.764s.784-1.764 1.75-1.764 1.75.79 1.75 1.764-.783 1.764-1.75 1.764zm13.5 12.268h-3v-5.604c0-3.368-4-3.113-4 0v5.604h-3v-11h3v1.765c1.396-2.586 7-2.777 7 2.476v6.759z',
+  },
+];
 
 const clamp01 = (v) => Math.min(Math.max(v, 0), 1);
 const smoothstep = (f) => f * f * (3 - 2 * f);
@@ -48,6 +62,7 @@ const CONFIG = {
   follow: 4.7,          // suavizado de la cabeza respecto al scroll (más alto = más inmediato)
   linger: 2.5,          // cuánto se demora la luz al pasar por el nombre (0 = velocidad uniforme)
   flicker: 0.45,        // profundidad del parpadeo de la luz (0 = luz estable)
+  subtitleReach: 6,     // alcance de la luz en el subtítulo, en múltiplos de su letra: se enciende cuando el haz pasa por el nombre
   // Resto de la página: el haz sigue bajando por títulos y tarjetas
   pageInner: 30,        // px: dentro de este radio un bloque recibe luz plena
   pageReach: 150,       // px: a partir de aquí no le llega luz
@@ -230,7 +245,9 @@ export default function LightHero() {
   const tailRef = useRef(0);      // longitud con signo de la estela
   const seedRef = useRef(null);
   const measureRef = useRef(null);
-  const [introDone, setIntroDone] = useState(false);
+  const subtitleRef = useRef(null);
+  const socialRef = useRef(null);
+  const subLettersRef = useRef([]);
 
   const track = () => ({ hero: geomRef.current.lut, page: pageRef.current?.lut });
 
@@ -412,6 +429,33 @@ export default function LightHero() {
         flickerNoise: prev?.flickerNoise ?? createNoise(mulberry32(seed ^ 0x5bd1e995)),
       };
       lettersRef.current = letters;
+
+      // Subtítulo: solo se ilumina, no guía el recorrido. Su luz se mide con la
+      // mayor de dos escalas (la del nombre o la suya ampliada) para que el haz
+      // lo alcance al pasar por el nombre tanto en móvil como en escritorio
+      const subSize = parseFloat(getComputedStyle(subtitleRef.current).fontSize);
+      const lightSize = Math.max(fontSize, subSize * CONFIG.subtitleReach);
+      // Los enlaces quedan más lejos del nombre: el doble de alcance para que también les llegue
+      const glowing = [
+        ...[...subtitleRef.current.querySelectorAll('[data-letter]')].map((el) => [el, lightSize]),
+        ...[...socialRef.current.querySelectorAll('[data-letter]')].map((el) => [el, lightSize * 2]),
+      ];
+      const prevSub = subLettersRef.current;
+      subLettersRef.current = glowing.map(([el, size], i) => {
+        const r = el.getBoundingClientRect();
+        const old = prevSub[i];
+        return {
+          el,
+          x: r.left - rect.left + r.width / 2,
+          y: r.top - rect.top + r.height * 0.55,
+          lightSize: size,
+          e: old?.e ?? 0,
+          peak: old?.peak ?? 0,
+          since: old?.since ?? 0,
+          visited: old?.visited ?? false,
+          painted: -1,
+        };
+      });
       measurePage(true);
 
       // Aplicar el recorte en el mismo frame en que cambia el trazado; si no,
@@ -423,7 +467,7 @@ export default function LightHero() {
 
     measureRef.current = measure;
     measure();
-    if (!reduced) lettersRef.current.forEach((l) => applyLight(l.el, l.e));
+    if (!reduced) [...lettersRef.current, ...subLettersRef.current].forEach((l) => applyLight(l.el, l.e));
 
     // La portada se mide al cambiar su escenario; la página, al cambiar su altura
     // (imágenes que cargan, fuentes) o la de la ventana (barra del navegador en móvil)
@@ -488,7 +532,6 @@ export default function LightHero() {
 
     const finishIntro = () => {
       mode = 'free';
-      setIntroDone(true);
     };
 
     // Progreso dentro de la portada (0–1)
@@ -548,6 +591,23 @@ export default function LightHero() {
         const f = clamp01((d - inner) / (reach - inner));
         const k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
         const shown = updateEnergy(letter, k, dt, flickerGain);
+        if (Math.abs(shown - letter.painted) > 0.004) {
+          applyLight(letter.el, shown);
+          letter.painted = shown;
+        }
+      }
+
+      // Subtítulo de la portada: misma luz con su propio alcance y la brasa del contenido.
+      // Si el haz ya ha salido de la portada, lo que no recibió luz queda al menos en brasa
+      const leftHero = head > g.lut.total && lit;
+      for (const letter of subLettersRef.current) {
+        const d = Math.hypot(hp.x - letter.x, hy - letter.y);
+        const li = letter.lightSize * CONFIG.lightInner;
+        const lr = letter.lightSize * CONFIG.lightReach;
+        const f = clamp01((d - li) / (lr - li));
+        let k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
+        if (leftHero) k = Math.max(k, CONFIG.pageResidual);
+        const shown = updateEnergy(letter, k, dt, flickerGain, CONFIG.pageResidual);
         if (Math.abs(shown - letter.painted) > 0.004) {
           applyLight(letter.el, shown);
           letter.painted = shown;
@@ -667,6 +727,7 @@ export default function LightHero() {
     defaults: TUNE_DEFAULTS,
     repaint: () => {
       lettersRef.current.forEach((l) => { l.painted = -1; });
+      subLettersRef.current.forEach((l) => { l.painted = -1; });
       pageRef.current?.lights.forEach((l) => { l.painted = -1; });
       pageRef.current?.letters.forEach((l) => { l.painted = -1; });
     },
@@ -798,20 +859,58 @@ export default function LightHero() {
             </h1>
 
             <p
-              className={`mx-auto mt-8 max-w-md text-balance text-base font-light leading-relaxed tracking-wide text-[#c2a37b] transition-opacity duration-1000 md:text-lg ${
-                introDone || reduced ? 'opacity-100' : 'opacity-0'
-              }`}
+              ref={subtitleRef}
+              className="mx-auto mt-8 max-w-md text-balance text-base font-light leading-relaxed tracking-wide md:text-lg"
+              style={{ color: reduced ? '#c2a37b' : 'transparent' }}
             >
-              Full Stack Developer. Backend, tooling y sistemas con IA.
+              <span className="sr-only">{SUBTITLE}</span>
+              <span aria-hidden="true">
+                {SUBTITLE.split(' ').map((word, w, words) => (
+                  <span key={w}>
+                    <span className="inline-block whitespace-nowrap">
+                      {[...word].map((ch, i) => (
+                        <span key={i} data-letter className="inline-block">
+                          {ch}
+                        </span>
+                      ))}
+                    </span>
+                    {w < words.length - 1 && ' '}
+                  </span>
+                ))}
+              </span>
             </p>
+
+            {/* Perfiles: el haz los descubre como al subtítulo; siempre se pueden pulsar y enfocar */}
+            <ul
+              ref={socialRef}
+              className="mt-8 flex justify-center gap-7"
+              style={{ color: reduced ? '#c2a37b' : 'transparent' }}
+            >
+              {SOCIAL.map(({ label, href, path }) => (
+                <li key={label}>
+                  <a
+                    data-letter
+                    href={href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label={label}
+                    className="block rounded p-1 transition-[filter] hover:brightness-125 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#ffb560]"
+                  >
+                    <svg viewBox="0 0 24 24" className="h-5 w-5 md:h-6 md:w-6" fill="currentColor" aria-hidden="true">
+                      <path d={path} />
+                    </svg>
+                  </a>
+                </li>
+              ))}
+            </ul>
           </div>
 
           {!reduced && (
             <p
               ref={hintRef}
-              className="absolute bottom-10 left-1/2 -translate-x-1/2 whitespace-nowrap text-xs uppercase tracking-[0.3em] text-[#a69d92] opacity-0 transition-opacity duration-700"
+              className="absolute bottom-10 left-1/2 -translate-x-1/2 whitespace-nowrap text-xs uppercase tracking-[0.3em] opacity-0 transition-opacity duration-700"
             >
-              Desliza para seguir la luz
+              <span className="hint-pulse">Desliza para seguir la luz</span>
             </p>
           )}
         </div>

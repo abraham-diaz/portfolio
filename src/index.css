@@ -212,3 +212,19 @@ html.lenis body {
     text-shadow: 0 0 14px oklch(0.72 0.17 62 / 0.35);
   }
 }
+
+/* Aviso de scroll de la portada: siempre legible, con un leve pulso de luz ámbar */
+@keyframes hint-pulse {
+  0%, 100% {
+    color: oklch(0.62 0.05 62);
+    text-shadow: 0 0 0 transparent;
+  }
+  50% {
+    color: oklch(0.76 0.1 62);
+    text-shadow: 0 0 12px oklch(0.72 0.17 62 / 0.3);
+  }
+}
+
+.hint-pulse {
+  animation: hint-pulse 3.2s ease-in-out infinite;
+}
