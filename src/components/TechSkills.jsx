@@ -34,7 +34,7 @@ export default function TechSkills() {
           <LitHeading className="text-4xl font-extralight tracking-tight md:text-6xl">
             Tecnologías
           </LitHeading>
-          <LitHeading as="p" className="mt-4 text-base font-light tracking-wide md:text-lg">
+          <LitHeading as="p" stop={false} reach={5} className="mt-4 text-base font-light tracking-wide md:text-lg">
             Herramientas con las que trabajo
           </LitHeading>
         </header>

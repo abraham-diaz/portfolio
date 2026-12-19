@@ -293,6 +293,7 @@ export default function LightHero() {
       const prevLetters = new Map((prev?.letters ?? []).map((l) => [l.el, l]));
       const letters = [...document.querySelectorAll('[data-lit-letters]')].flatMap((heading) => {
         const fontSize = parseFloat(getComputedStyle(heading).fontSize);
+        const lightSize = fontSize * (Number(heading.dataset.reach) || 1); // base de los radios de luz
         return [...heading.querySelectorAll('[data-letter]')].map((el) => {
           const r = el.getBoundingClientRect();
           const old = prevLetters.get(el);
@@ -301,6 +302,7 @@ export default function LightHero() {
             x: r.left + r.width / 2,
             y: r.top + scrollY + r.height * 0.55,
             fontSize,
+            lightSize,
             e: old?.e ?? 0,
             peak: old?.peak ?? 0,
             since: old?.since ?? 0,
@@ -562,8 +564,8 @@ export default function LightHero() {
       // Títulos de la página: misma luz que el nombre, con radios según su propia letra
       for (const letter of p.letters) {
         const d = Math.hypot(hp.x - letter.x, docY - letter.y);
-        const li = letter.fontSize * CONFIG.lightInner;
-        const lr = letter.fontSize * CONFIG.lightReach;
+        const li = letter.lightSize * CONFIG.lightInner;
+        const lr = letter.lightSize * CONFIG.lightReach;
         const f = clamp01((d - li) / (lr - li));
         let k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
         if (docY > letter.y + letter.fontSize) k = Math.max(k, ember);

@@ -48,7 +48,7 @@ export default function Projects() {
           <LitHeading className="text-4xl font-extralight tracking-tight md:text-6xl">
             Proyectos
           </LitHeading>
-          <LitHeading as="p" className="mt-4 text-base font-light tracking-wide md:text-lg">
+          <LitHeading as="p" stop={false} reach={5} className="mt-4 text-base font-light tracking-wide md:text-lg">
             Algunos de mis trabajos recientes
           </LitHeading>
         </header>
