@@ -18,6 +18,10 @@ export function useLenis() {
       touchMultiplier: 2,
       wheelMultiplier: 1,
       infinite: false,
+      // Los enlaces #seccion (navegación) bajan con el mismo scroll suave;
+      // con movimiento reducido saltan directamente
+      // (el margen bajo la navegación fija lo pone scroll-mt en cada sección)
+      anchors: { immediate: window.matchMedia('(prefers-reduced-motion: reduce)').matches },
     });
 
     lenisRef.current = lenis;
@@ -26,15 +30,17 @@ export function useLenis() {
     document.documentElement.classList.add('lenis');
 
     // RequestAnimationFrame loop para Lenis
+    let frame;
     function raf(time) {
       lenis.raf(time);
-      requestAnimationFrame(raf);
+      frame = requestAnimationFrame(raf);
     }
 
-    requestAnimationFrame(raf);
+    frame = requestAnimationFrame(raf);
 
     // Cleanup
     return () => {
+      cancelAnimationFrame(frame);
       lenis.destroy();
       document.documentElement.classList.remove('lenis');
       lenisRef.current = null;

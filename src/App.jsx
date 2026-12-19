@@ -1,4 +1,5 @@
 import LightHero from './components/LightHero.jsx';
+import Nav from './components/Nav.jsx';
 import TechSkills from './components/TechSkills.jsx';
 import Projects from './components/Projects.jsx';
 import Footer from './components/Footer.jsx';
@@ -16,13 +17,14 @@ function App() {
     <LenisContext.Provider value={lenis}>
       <div className="min-h-screen bg-[#111113] font-sans">
         <LightHero />
+        <Nav />
 
         <main className="relative">
-          <section id="skills">
+          <section id="skills" className="scroll-mt-24">
             <TechSkills />
           </section>
 
-          <section id="projects">
+          <section id="projects" className="scroll-mt-24">
             <Projects />
           </section>
         </main>

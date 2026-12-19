@@ -27,7 +27,7 @@ const skillsByCategory = categoryOrder.map((cat) => ({
 // data-light: el elemento se ilumina cuando el haz pasa cerca.
 export default function TechSkills() {
   return (
-    <div className="px-6 py-32 md:py-40">
+    <div className="px-6 pb-32 pt-12 md:pb-40 md:pt-16">
       <div className="mx-auto max-w-5xl">
         <header className="mb-16 text-center md:mb-20">
           <h2 data-beam-stop data-light className="lit-title text-4xl font-extralight tracking-tight md:text-6xl">

@@ -217,6 +217,7 @@ export default function LightHero() {
   const stageRef = useRef(null);
   const svgRef = useRef(null);
   const titleRef = useRef(null);
+  const textRef = useRef(null);
   const hintRef = useRef(null);
   const ambientRef = useRef(null);
   const els = useRef({ tail: [], glow: [] });
@@ -386,6 +387,27 @@ export default function LightHero() {
       cancelAnimationFrame(pending);
     };
   }, [reduced]);
+
+  // Al salir de la portada, nombre y subtítulo se desvanecen mientras suben: ya
+  // no se ven cuando aparece la navegación fija y nunca quedan letras sobre letras
+  useEffect(() => {
+    let shown = -1;
+    const update = () => {
+      const top = stageRef.current.getBoundingClientRect().top;
+      const o = smoothstep(clamp01(1 + top / (window.innerHeight * 0.35)));
+      if (Math.abs(o - shown) < 0.002) return;
+      shown = o;
+      textRef.current.style.opacity = o.toFixed(3);
+      textRef.current.style.visibility = o > 0 ? '' : 'hidden';
+    };
+    update();
+    window.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('resize', update);
+    return () => {
+      window.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+    };
+  }, []);
 
   // Sin animación, todo el contenido se muestra con luz plena
   useEffect(() => {
@@ -665,7 +687,7 @@ export default function LightHero() {
           ref={stageRef}
           className="sticky top-0 flex h-screen flex-col items-center justify-center overflow-hidden px-4"
         >
-          <div className="relative z-10 text-center">
+          <div ref={textRef} className="relative z-10 text-center">
             <h1
               ref={titleRef}
               className="font-extralight leading-[1.05] tracking-tight"

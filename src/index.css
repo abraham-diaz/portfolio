@@ -193,3 +193,19 @@ html.lenis body {
     filter: grayscale(calc(1 - var(--light, 0))) brightness(calc(0.6 + 0.4 * var(--light, 0)));
   }
 }
+
+/* Navegación: muy tenue en reposo, la sección actual algo más encendida
+   y plena luz al pasar el ratón o con el teclado */
+@layer components {
+  .nav-link {
+    color: oklch(0.52 0.03 62);
+  }
+  .nav-link[aria-current] {
+    color: oklch(0.68 0.07 62);
+  }
+  .nav-link:hover,
+  .nav-link:focus-visible {
+    color: oklch(0.84 0.12 62);
+    text-shadow: 0 0 14px oklch(0.72 0.17 62 / 0.35);
+  }
+}
