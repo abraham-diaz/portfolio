@@ -95,7 +95,7 @@ function crPoint(p0, p1, p2, p3, u) {
   return mix(b1, b2, t1, t2);
 }
 
-export function sampleCurve(pts) {
+function sampleCurve(pts) {
   const reflect = (a, b) => ({ x: 2 * a.x - b.x, y: 2 * a.y - b.y });
   const ext = [reflect(pts[0], pts[1]), ...pts, reflect(pts.at(-1), pts.at(-2))];
   const out = [];
@@ -108,7 +108,7 @@ export function sampleCurve(pts) {
 }
 
 // Redistribuye la polilínea con puntos equidistantes
-export function resample(pts, step) {
+function resample(pts, step) {
   const out = [{ ...pts[0] }];
   let need = step;
   for (let i = 1; i < pts.length; i++) {
@@ -128,9 +128,8 @@ export function resample(pts, step) {
   return out;
 }
 
-// Desplaza cada punto en perpendicular: ondulación amplia + leve temblor de pulso.
-// Con `pinStart` la ondulación nace de cero para que el primer punto no se mueva.
-export function displace(pts, fs, noise, pinStart = false) {
+// Desplaza cada punto en perpendicular: ondulación amplia + leve temblor de pulso
+function displace(pts, fs, noise) {
   let s = 0;
   return pts.map((p, i) => {
     const a = pts[Math.max(0, i - 1)];
@@ -139,8 +138,7 @@ export function displace(pts, fs, noise, pinStart = false) {
     const nx = -(b.y - a.y) / len;
     const ny = (b.x - a.x) / len;
     if (i > 0) s += dist(pts[i - 1], p);
-    const taper = pinStart ? smoothstep(clamp(s / (fs * 3), 0, 1)) : 1;
-    const off = (noise(s / (fs * 2.4)) * fs * 0.16 + noise(s / (fs * 0.45) + 97) * fs * 0.025) * taper;
+    const off = noise(s / (fs * 2.4)) * fs * 0.16 + noise(s / (fs * 0.45) + 97) * fs * 0.025;
     return { x: p.x + nx * off, y: p.y + ny * off };
   });
 }
@@ -209,13 +207,11 @@ export function pointAt(lut, length) {
   };
 }
 
-/** Longitud del recorrido en el punto más cercano a (x, y), buscando entre las longitudes `from` y `to`. */
-export function nearestLength(lut, x, y, from = 0, to = lut.total) {
+/** Longitud del recorrido en el punto más cercano a (x, y). */
+export function nearestLength(lut, x, y) {
   let best = 0;
   let bestDist = Infinity;
-  const i0 = Math.max(0, Math.floor(from / lut.step));
-  const i1 = Math.min(lut.n, Math.ceil(to / lut.step));
-  for (let i = i0; i <= i1; i++) {
+  for (let i = 0; i <= lut.n; i++) {
     const d = (lut.xs[i] - x) ** 2 + (lut.ys[i] - y) ** 2;
     if (d < bestDist) {
       bestDist = d;
@@ -265,104 +261,4 @@ export function lengthAtTime(lut, T, u) {
   if (lo === 0) return 0;
   const span = T[lo] - T[lo - 1] || 1;
   return Math.min(((lo - 1) + (target - T[lo - 1]) / span) * lut.step, lut.total);
-}
-
-// ---------------------------------------------------------------------------
-// Recorrido por el resto de la página
-//
-// Arranca donde termina el de la portada y baja en zigzag atravesando cada
-// parada (títulos, tarjetas…) de lado a lado, alternando el sentido según
-// desde dónde llega. Las coordenadas son de documento, no de pantalla.
-
-/**
- * `stops`: paradas ordenadas de arriba abajo, cada una con su caja en el
- * documento (`left`, `right`, `cy`) y el tamaño de su letra (`fs`).
- */
-export function generatePagePath(stops, { width, start, wobble, heading }, seed) {
-  const rand = mulberry32(seed);
-  const noise = createNoise(rand);
-  const r = (a, b) => lerp(a, b, rand());
-  // Margen con los bordes: la ondulación no debe sacar la cabeza de la pantalla
-  const margin = Math.max(36, width * 0.05) + wobble * 0.2;
-  const cx = (x) => clamp(x, margin, width - margin);
-  const pts = [{ ...start }];
-  // Continuación de un recorrido: arranca en la dirección que ya llevaba, sin quiebro
-  if (heading) pts.push({ x: start.x + heading.x * wobble, y: start.y + heading.y * wobble });
-  let prev = pts.at(-1);
-
-  for (const s of stops) {
-    const pad = s.fs * r(0.5, 1.1);
-    const ltr = prev.x < (s.left + s.right) / 2;
-    const x0 = cx(ltr ? s.left - pad : s.right + pad);
-    const x1 = cx(ltr ? s.right + pad : s.left - pad);
-    const keys = Math.max(2, Math.round(Math.abs(x1 - x0) / (s.fs * 2.5)) + 1);
-    for (let k = 0; k < keys; k++) {
-      const span = (x1 - x0) / (keys - 1);
-      const jitter = k > 0 && k < keys - 1 ? r(-0.2, 0.2) * span : 0;
-      pts.push({ x: x0 + span * k + jitter, y: s.cy + r(-0.3, 0.3) * s.fs });
-    }
-    prev = pts.at(-1);
-  }
-
-  // Los giros de la curva se abren más allá de los puntos clave: tope final con los bordes
-  const edge = Math.max(24, width * 0.04);
-  const curve = displace(resample(sampleCurve(pts), STEP), wobble, noise, Boolean(heading))
-    .map((p, i) => (i === 0 && heading ? p : { x: clamp(p.x, edge, width - edge), y: p.y }));
-  return toLUT(resample(curve, STEP));
-}
-
-/**
- * Cuánto scroll cuesta cada tramo: lo que baja más una parte de lo que se
- * desplaza en horizontal, para que cruzar un título no sea un latigazo.
- * Normalizado a [0, 1], mismo formato que `buildTimeMap`.
- */
-export function buildScrollMap(lut, horizontal) {
-  const T = new Float32Array(lut.n + 1);
-  for (let i = 1; i <= lut.n; i++) {
-    const dx = Math.abs(lut.xs[i] - lut.xs[i - 1]);
-    const dy = Math.abs(lut.ys[i] - lut.ys[i - 1]);
-    T[i] = T[i - 1] + dy + horizontal * dx + 0.05;
-  }
-  const end = T[lut.n] || 1;
-  for (let i = 0; i <= lut.n; i++) T[i] /= end;
-  return T;
-}
-
-/** Altura máxima alcanzada hasta cada punto: permite buscar por altura aunque la curva ondule. */
-export function buildDepthMap(lut) {
-  const D = new Float32Array(lut.n + 1);
-  let max = -Infinity;
-  for (let i = 0; i <= lut.n; i++) {
-    max = Math.max(max, lut.ys[i]);
-    D[i] = max;
-  }
-  return D;
-}
-
-/** Primera longitud del recorrido que llega a la altura `y`. */
-export function lengthAtDepth(lut, D, y) {
-  let lo = 0;
-  let hi = lut.n;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (D[mid] < y) lo = mid + 1;
-    else hi = mid;
-  }
-  return Math.min(lo * lut.step, lut.total);
-}
-
-/**
- * Recorrido que conserva el de `lut` hasta la longitud `length` y sigue con
- * `next`, que debe empezar en el punto de corte. Mismo paso entre puntos.
- */
-export function spliceLUT(lut, length, next) {
-  const cut = Math.min(Math.floor(length / lut.step), lut.n);
-  const n = cut + next.n;
-  const xs = new Float32Array(n + 1);
-  const ys = new Float32Array(n + 1);
-  xs.set(lut.xs.subarray(0, cut + 1));
-  ys.set(lut.ys.subarray(0, cut + 1));
-  xs.set(next.xs.subarray(1), cut + 1);
-  ys.set(next.ys.subarray(1), cut + 1);
-  return { total: cut * lut.step + next.total, step: lut.step, n, xs, ys };
 }

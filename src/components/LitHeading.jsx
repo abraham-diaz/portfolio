@@ -1,9 +1,9 @@
 // Título que el haz enciende letra a letra, igual que el nombre de la portada.
 // El texto completo queda para lectores de pantalla; las letras sueltas son
 // solo visuales. Sin animación (o sin JavaScript) se ve entero con lit-title.
-// `stop`: el haz lo cruza de lado a lado. `reach`: multiplica el alcance de la
-// luz sobre sus letras; un subtítulo que el haz no cruza lo usa para encenderse
-// cuando el haz pasa por el título de encima.
+// `stop`: sin cursor, la luz viene a recorrerlo letra a letra por su cuenta.
+// `reach`: multiplica el alcance de la luz sobre sus letras; un subtítulo lo usa
+// para encenderse cuando la luz pasa por el título de encima.
 export default function LitHeading({ as = 'h2', children, className = '', stop = true, reach }) {
   const Tag = as;
   const words = String(children).split(' ');

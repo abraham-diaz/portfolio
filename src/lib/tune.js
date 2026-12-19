@@ -35,10 +35,12 @@ export const TUNE_PARAMS = [
 
   { group: 'Resto de la página', label: 'Radio de luz plena (px)', path: 'CONFIG.pageInner', min: 0, max: 200, step: 5, effect: 'live' },
   { group: 'Resto de la página', label: 'Alcance de la luz (px)', path: 'CONFIG.pageReach', min: 60, max: 600, step: 10, effect: 'live' },
-  { group: 'Resto de la página', label: 'Coste de cruzar en horizontal', path: 'CONFIG.pathHorizontal', min: 0, max: 1.5, step: 0.05, effect: 'geometry' },
-  { group: 'Resto de la página', label: 'Ondulación del recorrido', path: 'CONFIG.pathWobble', min: 0, max: 200, step: 5, effect: 'geometry' },
-  { group: 'Resto de la página', label: 'Altura mínima de la cabeza', path: 'CONFIG.viewTop', min: 0, max: 0.5, step: 0.01, effect: 'live' },
-  { group: 'Resto de la página', label: 'Altura máxima de la cabeza', path: 'CONFIG.viewBottom', min: 0.5, max: 1, step: 0.01, effect: 'live' },
+  { group: 'Resto de la página', label: 'Seguir al cursor (Hz)', path: 'CONFIG.freeFollow', min: 0.2, max: 4, step: 0.05, effect: 'live' },
+  { group: 'Resto de la página', label: 'Velocidad de la deriva (Hz)', path: 'CONFIG.driftFollow', min: 0.1, max: 2, step: 0.05, effect: 'live' },
+  { group: 'Resto de la página', label: 'Amortiguación (1 = sin rebote)', path: 'CONFIG.freeDamping', min: 0.3, max: 1.5, step: 0.05, effect: 'live' },
+  { group: 'Resto de la página', label: 'Vaivén junto al cursor (px)', path: 'CONFIG.sway', min: 0, max: 30, step: 1, effect: 'live' },
+  { group: 'Resto de la página', label: 'Tiempo en soltarse al salir (s)', path: 'CONFIG.release', min: 0.2, max: 4, step: 0.1, effect: 'live' },
+  { group: 'Resto de la página', label: 'Tiempo en el punto tocado (s)', path: 'CONFIG.tapHold', min: 0.5, max: 8, step: 0.25, effect: 'live' },
 
   { group: 'Intro', label: 'Oscuridad inicial (ms)', path: 'CONFIG.introDelay', min: 0, max: 3000, step: 50, effect: 'intro' },
   { group: 'Intro', label: 'Duración (ms)', path: 'CONFIG.introDuration', min: 1000, max: 12000, step: 100, effect: 'intro' },

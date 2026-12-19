@@ -10,11 +10,6 @@ import {
   mulberry32,
   pointAt,
   nearestLength,
-  generatePagePath,
-  buildScrollMap,
-  buildDepthMap,
-  lengthAtDepth,
-  spliceLUT,
 } from '../lib/threadGeometry';
 
 const NAME = ['Abraham', 'Díaz'];
@@ -70,13 +65,17 @@ const CONFIG = {
   linger: 2.5,          // cuánto se demora la luz al pasar por el nombre (0 = velocidad uniforme)
   flicker: 0.45,        // profundidad del parpadeo de la luz (0 = luz estable)
   subtitleReach: 6,     // alcance de la luz en el subtítulo, en múltiplos de su letra: se enciende cuando el haz pasa por el nombre
-  // Resto de la página: el haz sigue bajando por títulos y tarjetas
+  // Resto de la página: el haz queda libre. Va hacia el cursor (o el dedo) con
+  // inercia; sin cursor deriva solo por el contenido. El scroll pasa el contenido
+  // por debajo de la luz, que se queda en su sitio de la pantalla
   pageInner: 30,        // px: dentro de este radio un bloque recibe luz plena
   pageReach: 150,       // px: a partir de aquí no le llega luz
-  pathHorizontal: 0.45, // cuánto scroll cuesta cruzar en horizontal (0 = solo cuenta lo que baja)
-  pathWobble: 70,       // ondulación del recorrido por la página
-  viewTop: 0.12,        // la cabeza nunca sube de esta altura de pantalla…
-  viewBottom: 0.9,      // …ni baja de esta
+  freeFollow: 1.1,      // rapidez con que sigue al cursor o al dedo (Hz; más alto = más ágil)
+  driftFollow: 0.45,    // rapidez de la deriva sin cursor (Hz)
+  freeDamping: 0.8,     // amortiguación del movimiento (1 = sin rebote, menos = más balanceo)
+  sway: 7,              // px de vaivén orgánico alrededor del cursor
+  tapHold: 2.5,         // segundos que la luz se queda donde tocaste antes de volver a derivar
+  release: 1.2,         // segundos que tarda en soltarse hacia el cursor al salir de la portada
 };
 
 // Semilla del recorrido: aleatoria en cada visita, o fija con ?seed=123 en la URL
@@ -148,14 +147,13 @@ function applyLight(el, e) {
     : 'none';
 }
 
-// Polilínea de una tabla entre las longitudes a y b, desplazada `dy` en vertical.
-// `cont` la une al tramo anterior en vez de empezar uno nuevo.
-function subpath(lut, a, b, dy, cont) {
+// Polilínea del recorrido de la portada entre las longitudes a y b, desplazada `dy` en vertical
+function subpath(lut, a, b, dy) {
   const from = Math.max(0, a);
   b = Math.min(b, lut.total);
   if (b <= from) return '';
   const p0 = pointAt(lut, from);
-  let d = `${cont ? 'L' : 'M'}${p0.x.toFixed(1)} ${(p0.y + dy).toFixed(1)}`;
+  let d = `M${p0.x.toFixed(1)} ${(p0.y + dy).toFixed(1)}`;
   for (let i = Math.ceil(from / lut.step); i * lut.step < b; i++) {
     d += `L${lut.xs[i].toFixed(1)} ${(lut.ys[i] + dy).toFixed(1)}`;
   }
@@ -163,27 +161,27 @@ function subpath(lut, a, b, dy, cont) {
   return `${d}L${p1.x.toFixed(1)} ${(p1.y + dy).toFixed(1)}`;
 }
 
-// El recorrido completo son dos tablas seguidas: la portada (coordenadas del
-// escenario fijo, que sube al terminar la sección) y la página (coordenadas de
-// documento). `view` dice dónde está cada una en pantalla este frame.
-function trackPath(track, a, b, view) {
-  const H = track.hero.total;
-  let d = a < H ? subpath(track.hero, a, Math.min(b, H), view.stageTop, false) : '';
-  if (track.page && b > H) d += subpath(track.page, Math.max(a - H, 0), b - H, -view.scrollY, d !== '');
+// Estela del haz libre: el rastro real de la cabeza, en coordenadas de documento
+// (del punto más antiguo al más reciente). Devuelve el tramo entre las distancias
+// a y b medidas hacia atrás desde la cabeza, ya en coordenadas de pantalla.
+function trailPath(trail, a, b, scrollY) {
+  let d = '';
+  let acc = 0;
+  for (let i = trail.length - 1; i > 0; i--) {
+    const p = trail[i];
+    const q = trail[i - 1];
+    const seg = Math.hypot(p.x - q.x, p.y - q.y);
+    const s0 = acc;
+    acc += seg;
+    if (acc < a) continue;
+    if (s0 > b) break;
+    const t0 = seg > 0 ? Math.max(0, (a - s0) / seg) : 0;
+    const t1 = seg > 0 ? Math.min(1, (b - s0) / seg) : 1;
+    if (!d) d = `M${(p.x + (q.x - p.x) * t0).toFixed(1)} ${(p.y + (q.y - p.y) * t0 - scrollY).toFixed(1)}`;
+    d += `L${(p.x + (q.x - p.x) * t1).toFixed(1)} ${(p.y + (q.y - p.y) * t1 - scrollY).toFixed(1)}`;
+  }
   return d;
 }
-
-function trackPoint(track, L, view) {
-  const H = track.hero.total;
-  if (!track.page || L <= H) {
-    const p = pointAt(track.hero, L);
-    return { x: p.x, y: p.y + view.stageTop };
-  }
-  const p = pointAt(track.page, L - H);
-  return { x: p.x, y: p.y - view.scrollY };
-}
-
-const trackTotal = (track) => track.hero.total + (track.page?.total ?? 0);
 
 // Distancia de un punto a una caja (0 si está dentro)
 function distToBox(x, y, b) {
@@ -215,24 +213,33 @@ function updateEnergy(item, k, dt, flickerGain, residual = CONFIG.residual) {
 // Reparte la estela entre los segmentos; el 0 es el más cercano a la cabeza.
 // `offset` lleva signo: positivo si el haz avanza (estela por detrás en el recorrido),
 // negativo si retrocede (la estela queda por delante en el recorrido, detrás en el movimiento).
-function drawSegments(segs, track, head, offset, view) {
+// `pathFor(a, b)` devuelve el trazado entre dos longitudes.
+function drawSegments(segs, pathFor, head, offset) {
   const n = segs.length;
   segs.forEach((el, i) => {
     const near = head - (i / n) * offset;
     const far = head - ((i + 1) / n) * offset;
-    el.setAttribute('d', trackPath(track, Math.min(near, far), Math.max(near, far), view));
+    el.setAttribute('d', pathFor(Math.min(near, far), Math.max(near, far)));
   });
 }
 
 // Dibuja el haz: solo existe la estela, lo recorrido antes vuelve a la oscuridad
-function drawBeam({ tail, glow }, track, head, offset, view) {
-  drawSegments(tail, track, head, offset * TAIL.length, view);
-  drawSegments(glow, track, head, offset * GLOW.length, view);
+function drawBeam({ tail, glow }, pathFor, head, offset) {
+  drawSegments(tail, pathFor, head, offset * TAIL.length);
+  drawSegments(glow, pathFor, head, offset * GLOW.length);
 }
 
-// Dónde está cada tabla en pantalla ahora mismo
+// Dónde está el escenario de la portada en pantalla ahora mismo
 function currentView(stage) {
   return { stageTop: stage.getBoundingClientRect().top, scrollY: window.scrollY };
+}
+
+const lerpPoint = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+
+function limitSpeed(vx, vy, max) {
+  const speed = Math.hypot(vx, vy);
+  const f = speed > max ? max / speed : 1;
+  return { vx: vx * f, vy: vy * f };
 }
 
 export default function LightHero() {
@@ -246,9 +253,9 @@ export default function LightHero() {
   const ambientRef = useRef(null);
   const els = useRef({ tail: [], glow: [] });
   const geomRef = useRef(null);   // recorrido de la portada
-  const pageRef = useRef(null);   // recorrido por el resto de la página
+  const pageRef = useRef(null);   // contenido iluminable del resto de la página
   const lettersRef = useRef([]);
-  const headRef = useRef(0);      // longitud de la cabeza sobre el recorrido completo
+  const headRef = useRef(0);      // longitud de la cabeza sobre el recorrido de la portada
   const tailRef = useRef(0);      // longitud con signo de la estela
   const seedRef = useRef(null);
   const measureRef = useRef(null);
@@ -256,17 +263,13 @@ export default function LightHero() {
   const socialRef = useRef(null);
   const subLettersRef = useRef([]);
 
-  const track = () => ({ hero: geomRef.current.lut, page: pageRef.current?.lut });
-
   // Medición: posiciones de las letras → trazado del hilo → tabla de puntos
   useLayoutEffect(() => {
     const stage = stageRef.current;
     const title = titleRef.current;
 
-    // Paradas y bloques iluminables del resto de la página, en coordenadas de documento.
-    // `full`: rehacer todo el recorrido (cambió la portada o su forma); si no, solo
-    // cambió la altura de la página y se conserva lo ya recorrido.
-    const measurePage = (full = false) => {
+    // Bloques, letras y destinos de la deriva del resto de la página, en coordenadas de documento
+    const measurePage = () => {
       const g = geomRef.current;
       if (!g) return;
       const section = sectionRef.current;
@@ -277,26 +280,6 @@ export default function LightHero() {
         const r = el.getBoundingClientRect();
         return { left: r.left, right: r.right, top: r.top + scrollY, bottom: r.bottom + scrollY };
       };
-
-      // Paradas que comparten altura (los grupos de una misma fila) se cruzan de una sola pasada
-      const stops = [...document.querySelectorAll('[data-beam-stop]')]
-        .map((el) => ({ ...box(el), fs: parseFloat(getComputedStyle(el).fontSize) }))
-        .filter((s) => s.bottom > s.top && s.top > start)
-        .sort((a, b) => a.top - b.top)
-        .reduce((rows, s) => {
-          const row = rows.at(-1);
-          if (row && s.top < row.bottom && row.top < s.bottom) {
-            Object.assign(row, {
-              left: Math.min(row.left, s.left),
-              right: Math.max(row.right, s.right),
-              top: Math.min(row.top, s.top),
-              bottom: Math.max(row.bottom, s.bottom),
-              fs: Math.max(row.fs, s.fs),
-            });
-          } else rows.push({ ...s });
-          return rows;
-        }, [])
-        .map((s) => ({ ...s, cy: (s.top + s.bottom) / 2 }));
 
       const prev = pageRef.current;
       const prevLights = new Map((prev?.lights ?? []).map((l) => [l.el, l]));
@@ -337,43 +320,17 @@ export default function LightHero() {
       });
       if (!reduced) letters.forEach((l) => applyLight(l.el, l.e));
 
-      const H = g.lut.total;
-      const headL = headRef.current - H;
-      const seed = seedRef.current ^ 0x2545f491;
-      let lut;
-      let hold = null;
-      if (prev && headL > 0 && prev.width === g.width && !full) {
-        // La cabeza ya iba por la página y cambia la altura (se despliega un proyecto,
-        // carga una imagen…): lo recorrido hasta la cabeza no se toca, así que cabeza
-        // y estela se quedan quietas. Solo se rehace el camino que queda por delante,
-        // desde la cabeza y en su misma dirección. La diferencia con lo que pide el
-        // scroll se disuelve al volver a desplazarse (ver targetFor).
-        const cut = Math.floor(headL / prev.lut.step);
-        const from = { x: prev.lut.xs[cut], y: prev.lut.ys[cut] };
-        const back = pointAt(prev.lut, Math.max(0, cut * prev.lut.step - 30));
-        const len = Math.hypot(from.x - back.x, from.y - back.y) || 1;
-        const heading = { x: (from.x - back.x) / len, y: (from.y - back.y) / len };
-        const ahead = stops.filter((s) => s.cy > from.y + s.fs);
-        const next = generatePagePath(ahead, { width: g.width, start: from, wobble: CONFIG.pathWobble, heading }, seed + cut);
-        lut = spliceLUT(prev.lut, headL, next);
-        hold = { length: headL, scrollY };
-      } else {
-        const exit = pointAt(g.lut, g.lut.total);
-        lut = generatePagePath(stops, { width: g.width, start: { x: exit.x, y: start + exit.y }, wobble: CONFIG.pathWobble }, seed);
-        // Cambio de ancho (girar el móvil…): el recorrido es otro, conservar el avance proporcional
-        if (prev && headL > 0) headRef.current = H + (headL / prev.lut.total) * lut.total;
-      }
-      pageRef.current = {
-        lut,
-        scrollMap: buildScrollMap(lut, CONFIG.pathHorizontal),
-        depth: buildDepthMap(lut),
-        start,
-        end: Math.max(start + 1, document.documentElement.scrollHeight - vh),
-        lights,
-        letters,
-        hold,
-        width: g.width,
-      };
+      // Destinos de la deriva cuando no hay cursor: títulos (que recorre letra a
+      // letra) y grupos (data-beam-stop) que la luz va a buscar por su cuenta
+      const prevTargets = new Map((prev?.targets ?? []).map((t) => [t.el, t]));
+      const targets = [...document.querySelectorAll('[data-beam-stop]')].map((el) => ({
+        el,
+        box: box(el),
+        letters: letters.filter((l) => el.contains(l.el)),
+        done: prevTargets.get(el)?.done ?? false,
+      }));
+
+      pageRef.current = { start, lights, letters, targets };
     };
 
     const measure = () => {
@@ -418,10 +375,7 @@ export default function LightHero() {
       const prev = geomRef.current;
       // Al redimensionar, conservar el punto del recorrido en tiempo, no en píxeles
       if (prev) {
-        const extra = headRef.current - prev.lut.total;
-        headRef.current = extra > 0
-          ? lut.total + extra
-          : lengthAtTime(lut, timeMap, timeAtLength(prev.lut, prev.timeMap, headRef.current));
+        headRef.current = lengthAtTime(lut, timeMap, timeAtLength(prev.lut, prev.timeMap, headRef.current));
         tailRef.current *= fontSize / prev.fontSize;
       }
       geomRef.current = {
@@ -463,12 +417,14 @@ export default function LightHero() {
           painted: -1,
         };
       });
-      measurePage(true);
+      measurePage();
 
       // Aplicar el recorte en el mismo frame en que cambia el trazado; si no,
-      // el navegador llega a pintar el hilo completo antes de que arranque el bucle
-      if (!reduced) {
-        drawBeam(els.current, track(), headRef.current, tailRef.current, currentView(stage));
+      // el navegador llega a pintar el hilo completo antes de que arranque el bucle.
+      // Bajo la portada el haz es libre y ya lo dibuja el bucle.
+      if (!reduced && window.scrollY <= pageRef.current.start) {
+        const { stageTop } = currentView(stage);
+        drawBeam(els.current, (a, b) => subpath(lut, a, b, stageTop), headRef.current, tailRef.current);
       }
     };
 
@@ -481,7 +437,7 @@ export default function LightHero() {
     let pending = 0;
     const remeasurePage = () => {
       cancelAnimationFrame(pending);
-      pending = requestAnimationFrame(() => measurePage());
+      pending = requestAnimationFrame(measurePage);
     };
     const ro = new ResizeObserver(measure);
     ro.observe(stage);
@@ -531,14 +487,42 @@ export default function LightHero() {
     let last = performance.now();
     let raf;
     let hintShown = false;
-    // 'intro': la luz cae sola hasta el reposo · 'free': el scroll controla todo el recorrido
+    // 'intro': la luz cae sola hasta el reposo · 'scroll': el scroll mueve la luz por la portada
     let mode = null;
     let introStart = 0;
     let restS = 0;       // progreso de scroll que equivale al punto de reposo
     let synced = false;  // el scroll inicial ya se ha aplicado y leído
+    // Haz libre bajo la portada: posición en pantalla, velocidad, rastro y largo de estela
+    let free = null;
+    // Última posición de la cabeza en la portada: al soltarse conserva la velocidad que llevaba
+    let lastHero = null;
+
+    // Cursor del ratón y toques: el ratón guía siempre que exista; un toque (no un
+    // arrastre de scroll, que el navegador cancela) guía durante `tapHold` segundos
+    const pointer = { x: 0, y: 0, mouse: false };
+    let tap = null;
+    let pressed = null;
+    const onMove = (e) => {
+      if (e.pointerType !== 'mouse') return;
+      pointer.x = e.clientX;
+      pointer.y = e.clientY;
+      pointer.mouse = true;
+    };
+    const onDown = (e) => {
+      if (e.pointerType !== 'mouse') pressed = { x: e.clientX, y: e.clientY };
+    };
+    const onUp = (e) => {
+      if (e.pointerType !== 'mouse' && pressed) tap = { ...pressed, time: performance.now() };
+      pressed = null;
+    };
+    const onCancel = () => { pressed = null; };
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerdown', onDown, { passive: true });
+    window.addEventListener('pointerup', onUp, { passive: true });
+    window.addEventListener('pointercancel', onCancel, { passive: true });
 
     const finishIntro = () => {
-      mode = 'free';
+      mode = 'scroll';
     };
 
     // Progreso dentro de la portada (0–1)
@@ -548,44 +532,141 @@ export default function LightHero() {
       return range > 0 ? clamp01((scrollY - section.offsetTop) / range) : 0;
     };
 
-    // Dónde debería estar la cabeza para este scroll: en la portada manda el
-    // mapa de tiempo del nombre; después, el del recorrido por la página, sin
-    // dejar nunca que la cabeza salga de la banda visible de la pantalla
-    const targetFor = (g, p, scrollY) => {
-      if (!p || scrollY <= p.start) return lengthAtTime(g.lut, g.timeMap, heroProgress(scrollY));
-      const vh = window.innerHeight;
-      const v = clamp01((scrollY - p.start) / (p.end - p.start));
-      let L = lengthAtTime(p.lut, p.scrollMap, v);
-      // Tras un cambio de altura la cabeza se quedó quieta: la diferencia con lo que
-      // pide el scroll se disuelve en algo más de media pantalla de desplazamiento
-      if (p.hold) {
-        const fade = 1 - smoothstep(clamp01(Math.abs(scrollY - p.hold.scrollY) / (vh * 0.6)));
-        if (fade > 0) L += (p.hold.length - lengthAtTime(p.lut, p.scrollMap, clamp01((p.hold.scrollY - p.start) / (p.end - p.start)))) * fade;
-        else p.hold = null; // ya se ha reincorporado: volver a ese scroll no debe devolverla al punto antiguo
+    const heroTarget = (g, scrollY) => lengthAtTime(g.lut, g.timeMap, heroProgress(scrollY));
+
+    // El haz se suelta al salir de la portada: arranca donde terminó su camino,
+    // con la estela que ya traía convertida en rastro
+    const startFree = (g, view, scrollY, now) => {
+      const head = headRef.current;
+      const trail = [];
+      for (let L = Math.max(0, head - g.fontSize * CONFIG.tailMax); L < head; L += 6) {
+        const q = pointAt(g.lut, L);
+        trail.push({ x: q.x, y: q.y + view.stageTop + scrollY });
       }
-      const y = pointAt(p.lut, L).y - scrollY;
-      if (y > vh * CONFIG.viewBottom) L = Math.min(L, lengthAtDepth(p.lut, p.depth, scrollY + vh * CONFIG.viewBottom));
-      else if (y < vh * CONFIG.viewTop) L = Math.max(L, lengthAtDepth(p.lut, p.depth, scrollY + vh * CONFIG.viewTop));
-      return g.lut.total + L;
+      const q = pointAt(g.lut, head);
+      trail.push({ x: q.x, y: q.y + view.stageTop + scrollY });
+      return {
+        x: q.x,
+        y: q.y + view.stageTop,
+        // Velocidad heredada, limitada para que un scroll brusco no la lance lejos
+        ...limitSpeed(lastHero?.vx ?? 0, lastHero?.vy ?? 0, 900),
+        since: now,
+        trail,
+        tail: Math.max(Math.abs(tailRef.current), g.fontSize * CONFIG.tailMin),
+      };
     };
 
-    const paint = (g, p, head, tail, dt, now, alpha) => {
-      const headEl = els.current.head;
-      const t = { hero: g.lut, page: p?.lut };
-      const view = currentView(stageRef.current);
+    // Sin cursor: la luz va a buscar, en la zona visible, el título o grupo más
+    // cercano que aún no ha descubierto (los títulos letra a letra). Si no queda
+    // nada, vaga despacio por el centro de la pantalla.
+    const driftTarget = (g, p, scrollY, vh, t) => {
+      let best = null;
+      let bestD = Infinity;
+      for (const target of p.targets) {
+        if (target.done) continue;
+        const top = target.box.top - scrollY;
+        const bottom = target.box.bottom - scrollY;
+        const cy = (top + bottom) / 2;
+        if (cy < vh * 0.12 || cy > vh * 0.85) continue;
+        let pt;
+        if (target.letters.length) {
+          const next = target.letters.find((l) => !l.visited);
+          if (!next) {
+            target.done = true;
+            continue;
+          }
+          pt = { x: next.x, y: next.y - scrollY };
+        } else {
+          pt = { x: (target.box.left + target.box.right) / 2, y: cy };
+          if (Math.hypot(pt.x - free.x, pt.y - free.y) < 40) {
+            target.done = true;
+            continue;
+          }
+        }
+        const d = Math.hypot(pt.x - free.x, pt.y - free.y);
+        if (d < bestD) {
+          bestD = d;
+          best = pt;
+        }
+      }
+      if (best) return best;
+      const n = g.flickerNoise;
+      return { x: g.width * (0.5 + 0.36 * n(t * 0.08 + 200)), y: vh * (0.55 + 0.12 * n(t * 0.07 + 300)) };
+    };
 
-      drawBeam(els.current, t, head, tail, view);
+    const updateFree = (g, p, view, scrollY, dt, now) => {
+      const vh = window.innerHeight;
+      const t = now / 1000;
+      const n = g.flickerNoise;
+      let target;
+      let follow;
+      if (pointer.mouse) {
+        // Junto al cursor, con un leve vaivén de llama
+        target = { x: pointer.x + n(t * 0.6 + 500) * CONFIG.sway, y: pointer.y + n(t * 0.55 + 600) * CONFIG.sway };
+        follow = CONFIG.freeFollow;
+      } else if (tap && now - tap.time < CONFIG.tapHold * 1000) {
+        target = tap;
+        follow = CONFIG.freeFollow;
+      } else {
+        target = driftTarget(g, p, scrollY, vh, t);
+        follow = CONFIG.driftFollow;
+      }
+
+      // La luz se queda junto al final de su camino mientras se suelta (por tiempo,
+      // no por scroll: igual de suave aunque el scroll sea rápido) y vuelve a él al
+      // acercarse de nuevo a la portada, donde se enganchará sola al llegar
+      const exitPoint = pointAt(g.lut, g.lut.total);
+      const exit = { x: exitPoint.x, y: exitPoint.y + view.stageTop };
+      const released = smoothstep(clamp01((now - free.since) / (CONFIG.release * 1000)));
+      const back = 1 - smoothstep(clamp01((scrollY - p.start) / (vh * 0.25)));
+      target = lerpPoint(target, exit, Math.max(back, 1 - released));
+
+      // Muelle amortiguado: la luz tiene peso, acelera y frena con suavidad
+      const k = (2 * Math.PI * follow) ** 2;
+      const c = 2 * CONFIG.freeDamping * Math.sqrt(k);
+      free.vx += (k * (target.x - free.x) - c * free.vx) * dt;
+      free.vy += (k * (target.y - free.y) - c * free.vy) * dt;
+      free.x += free.vx * dt;
+      free.y += free.vy * dt;
+      free.x = Math.min(Math.max(free.x, 12), g.width - 12);
+      free.y = Math.min(Math.max(free.y, 12), vh - 12);
+
+      // Rastro en coordenadas de documento: con el scroll, aunque la luz siga
+      // quieta en pantalla, la estela se estira por el contenido que pasa debajo
+      const point = { x: free.x, y: free.y + scrollY };
+      const prev = free.trail.at(-1);
+      const moved = Math.hypot(point.x - prev.x, point.y - prev.y);
+      if (moved > 1.5) free.trail.push(point);
+
+      const minTail = g.fontSize * CONFIG.tailMin;
+      const maxTail = g.fontSize * CONFIG.tailMax;
+      const speed = dt > 0 ? moved / dt : 0;
+      const wanted = Math.min(maxTail, Math.max(minTail, speed * CONFIG.tailTime));
+      free.tail += (wanted - free.tail) * (1 - Math.exp(-5 * dt));
+
+      // Olvidar el rastro que ya no puede formar parte de la estela
+      let acc = 0;
+      for (let i = free.trail.length - 1; i > 0; i--) {
+        acc += Math.hypot(free.trail[i].x - free.trail[i - 1].x, free.trail[i].y - free.trail[i - 1].y);
+        if (acc > maxTail * 1.2) {
+          free.trail.splice(0, i - 1);
+          break;
+        }
+      }
+    };
+
+    const paint = (g, p, hp, view, dt, now, alpha, visible, inFree) => {
+      const headEl = els.current.head;
       svgRef.current.style.opacity = alpha.toFixed(3);
 
-      const hp = trackPoint(t, head, view);
       const flicker = flickerAt(g.flickerNoise, now / 1000);
-      const visible = head > 1 ? (flicker * alpha).toFixed(3) : '0';
+      const opacity = visible ? (flicker * alpha).toFixed(3) : '0';
       headEl.setAttribute('transform', `translate(${hp.x.toFixed(1)} ${hp.y.toFixed(1)}) scale(${(0.9 + 0.1 * flicker).toFixed(3)})`);
-      headEl.style.opacity = visible;
+      headEl.style.opacity = opacity;
       ambientRef.current.style.transform = `translate3d(${hp.x}px, ${hp.y}px, 0) translate(-50%, -50%)`;
-      ambientRef.current.style.opacity = visible;
+      ambientRef.current.style.opacity = opacity;
 
-      const lit = head > 1 && alpha > 0;
+      const lit = visible && alpha > 0;
       // Mismo factor de parpadeo para todo: no altera el orden por distancia
       const flickerGain = 1 - (1 - flicker) * CONFIG.flickerLetters;
 
@@ -606,7 +687,7 @@ export default function LightHero() {
 
       // Subtítulo de la portada: misma luz con su propio alcance y la brasa del contenido.
       // Si el haz ya ha salido de la portada, lo que no recibió luz queda al menos en brasa
-      const leftHero = head > g.lut.total && lit;
+      const leftHero = inFree && lit;
       for (const letter of subLettersRef.current) {
         const d = Math.hypot(hp.x - letter.x, hy - letter.y);
         const li = letter.lightSize * CONFIG.lightInner;
@@ -666,6 +747,7 @@ export default function LightHero() {
       const p = pageRef.current;
       const scrollY = window.scrollY;
       const s = heroProgress(scrollY);
+      const view = currentView(stageRef.current);
 
       if (mode === null) {
         const section = sectionRef.current;
@@ -683,42 +765,74 @@ export default function LightHero() {
           // Entrada a mitad de página: el haz aparece ya en su sitio, sin recorrer
           // a toda velocidad el camino desde el principio
           finishIntro();
-          headRef.current = targetFor(g, p, scrollY);
+          headRef.current = heroTarget(g, scrollY);
           tailRef.current = 0;
         }
       }
 
-      let target;
-      let alpha = 1;
-      if (mode === 'intro') {
-        if (!synced && Math.abs(s - restS) < 0.005) synced = true;
-        const elapsed = now - introStart - CONFIG.introDelay;
-        const introT = clamp01(elapsed / CONFIG.introDuration);
-        alpha = clamp01(elapsed / 600); // el haz aparece con un fundido, no de golpe
-        const u = g.entryU + easeInOutSine(introT) * (g.restU - g.entryU);
-        target = lengthAtTime(g.lut, g.timeMap, u);
-        // Si el usuario hace scroll durante la intro, toma el control
-        if ((synced && Math.abs(s - restS) > 0.005) || introT >= 1) finishIntro();
+      let inFree = mode === 'scroll' && p && scrollY > p.start;
+      if (!inFree && free) {
+        // De vuelta en la portada: sigue libre hasta llegar por sí misma al final
+        // de su camino, y solo entonces la portada retoma el control
+        const end = pointAt(g.lut, g.lut.total);
+        if (Math.hypot(free.x - end.x, free.y - (end.y + view.stageTop)) > 6) inFree = true;
       }
-      if (mode === 'free') target = targetFor(g, p, scrollY);
-      target = Math.min(target, trackTotal({ hero: g.lut, page: p?.lut }));
+      let alpha = 1;
+      let hp;
+      let visible;
 
-      const prevHead = headRef.current;
-      headRef.current += (target - prevHead) * (1 - Math.exp(-CONFIG.follow * dt));
+      if (inFree) {
+        if (!free) free = startFree(g, view, scrollY, now);
+        updateFree(g, p, view, scrollY, dt, now);
+        drawBeam(els.current, (a, b) => trailPath(free.trail, a, b, scrollY), 0, -free.tail);
+        hp = { x: free.x, y: free.y };
+        visible = true;
+      } else {
+        if (free) {
+          // Ya está en el final de su camino: la portada retoma el control desde ahí
+          free = null;
+          headRef.current = g.lut.total;
+          tailRef.current = -g.fontSize * CONFIG.tailMin;
+        }
+        let target;
+        if (mode === 'intro') {
+          if (!synced && Math.abs(s - restS) < 0.005) synced = true;
+          const elapsed = now - introStart - CONFIG.introDelay;
+          const introT = clamp01(elapsed / CONFIG.introDuration);
+          alpha = clamp01(elapsed / 600); // el haz aparece con un fundido, no de golpe
+          const u = g.entryU + easeInOutSine(introT) * (g.restU - g.entryU);
+          target = lengthAtTime(g.lut, g.timeMap, u);
+          // Si el usuario hace scroll durante la intro, toma el control
+          if ((synced && Math.abs(s - restS) > 0.005) || introT >= 1) finishIntro();
+        } else {
+          target = heroTarget(g, scrollY);
+        }
 
-      // Estela: lo recorrido en los últimos tailTime s, orientada según el sentido del movimiento.
-      // Pasa por cero al cambiar de sentido, así que se recoge y se vuelve a estirar sin saltos.
-      const velocity = dt > 0 ? (headRef.current - prevHead) / dt : 0;
-      const minTail = g.fontSize * CONFIG.tailMin;
-      const maxTail = g.fontSize * CONFIG.tailMax;
-      const prevTail = tailRef.current;
-      const dir = Math.abs(velocity) > 2 ? Math.sign(velocity) : Math.sign(prevTail) || 1;
-      const wanted = dir * Math.min(maxTail, Math.max(minTail, Math.abs(velocity) * CONFIG.tailTime));
-      tailRef.current = prevTail + (wanted - prevTail) * (1 - Math.exp(-5 * dt));
+        const prevHead = headRef.current;
+        headRef.current += (target - prevHead) * (1 - Math.exp(-CONFIG.follow * dt));
 
-      paint(g, p, headRef.current, tailRef.current, dt, now, alpha);
+        // Estela: lo recorrido en los últimos tailTime s, orientada según el sentido del movimiento.
+        // Pasa por cero al cambiar de sentido, así que se recoge y se vuelve a estirar sin saltos.
+        const velocity = dt > 0 ? (headRef.current - prevHead) / dt : 0;
+        const minTail = g.fontSize * CONFIG.tailMin;
+        const maxTail = g.fontSize * CONFIG.tailMax;
+        const prevTail = tailRef.current;
+        const dir = Math.abs(velocity) > 2 ? Math.sign(velocity) : Math.sign(prevTail) || 1;
+        const wanted = dir * Math.min(maxTail, Math.max(minTail, Math.abs(velocity) * CONFIG.tailTime));
+        tailRef.current = prevTail + (wanted - prevTail) * (1 - Math.exp(-5 * dt));
 
-      const showHint = mode === 'free' && Math.abs(s - restS) < 0.02 && (!p || scrollY < p.start);
+        drawBeam(els.current, (a, b) => subpath(g.lut, a, b, view.stageTop), headRef.current, tailRef.current);
+        const q = pointAt(g.lut, headRef.current);
+        hp = { x: q.x, y: q.y + view.stageTop };
+        visible = headRef.current > 1;
+        lastHero = lastHero && dt > 0
+          ? { x: hp.x, y: hp.y, vx: (hp.x - lastHero.x) / dt, vy: (hp.y - lastHero.y) / dt }
+          : { x: hp.x, y: hp.y, vx: 0, vy: 0 };
+      }
+
+      paint(g, p, hp, view, dt, now, alpha, visible, inFree);
+
+      const showHint = mode === 'scroll' && !inFree && Math.abs(s - restS) < 0.02;
       if (showHint !== hintShown) {
         hintShown = showHint;
         hintRef.current.style.opacity = showHint ? '1' : '0';
@@ -726,7 +840,13 @@ export default function LightHero() {
     };
 
     raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
   }, [reduced]);
 
   const tuneApi = TUNE && {
