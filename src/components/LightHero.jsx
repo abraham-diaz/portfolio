@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { loadTune } from '../lib/tune';
-import { useScroll, useReducedMotion } from 'framer-motion';
+import { useReducedMotion } from 'framer-motion';
 import {
   generateThread,
   buildTimeMap,
@@ -10,6 +10,10 @@ import {
   mulberry32,
   pointAt,
   nearestLength,
+  generatePagePath,
+  buildScrollMap,
+  buildDepthMap,
+  lengthAtDepth,
 } from '../lib/threadGeometry';
 
 const NAME = ['Abraham', 'Díaz'];
@@ -42,6 +46,13 @@ const CONFIG = {
   follow: 4.7,          // suavizado de la cabeza respecto al scroll (más alto = más inmediato)
   linger: 2.5,          // cuánto se demora la luz al pasar por el nombre (0 = velocidad uniforme)
   flicker: 0.45,        // profundidad del parpadeo de la luz (0 = luz estable)
+  // Resto de la página: el haz sigue bajando por títulos y tarjetas
+  pageInner: 40,        // px: dentro de este radio un bloque recibe luz plena
+  pageReach: 260,       // px: a partir de aquí no le llega luz
+  pathHorizontal: 0.45, // cuánto scroll cuesta cruzar en horizontal (0 = solo cuenta lo que baja)
+  pathWobble: 70,       // ondulación del recorrido por la página
+  viewTop: 0.12,        // la cabeza nunca sube de esta altura de pantalla…
+  viewBottom: 0.9,      // …ni baja de esta
 };
 
 // Semilla del recorrido: aleatoria en cada visita, o fija con ?seed=123 en la URL
@@ -113,36 +124,91 @@ function applyLight(el, e) {
     : 'none';
 }
 
-// Polilínea del recorrido entre las longitudes a y b, leída de la tabla de puntos
-function subpath(lut, a, b) {
+// Polilínea de una tabla entre las longitudes a y b, desplazada `dy` en vertical.
+// `cont` la une al tramo anterior en vez de empezar uno nuevo.
+function subpath(lut, a, b, dy, cont) {
   const from = Math.max(0, a);
   b = Math.min(b, lut.total);
   if (b <= from) return '';
   const p0 = pointAt(lut, from);
-  let d = `M${p0.x.toFixed(1)} ${p0.y.toFixed(1)}`;
+  let d = `${cont ? 'L' : 'M'}${p0.x.toFixed(1)} ${(p0.y + dy).toFixed(1)}`;
   for (let i = Math.ceil(from / lut.step); i * lut.step < b; i++) {
-    d += `L${lut.xs[i].toFixed(1)} ${lut.ys[i].toFixed(1)}`;
+    d += `L${lut.xs[i].toFixed(1)} ${(lut.ys[i] + dy).toFixed(1)}`;
   }
   const p1 = pointAt(lut, b);
-  return `${d}L${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
+  return `${d}L${p1.x.toFixed(1)} ${(p1.y + dy).toFixed(1)}`;
+}
+
+// El recorrido completo son dos tablas seguidas: la portada (coordenadas del
+// escenario fijo, que sube al terminar la sección) y la página (coordenadas de
+// documento). `view` dice dónde está cada una en pantalla este frame.
+function trackPath(track, a, b, view) {
+  const H = track.hero.total;
+  let d = a < H ? subpath(track.hero, a, Math.min(b, H), view.stageTop, false) : '';
+  if (track.page && b > H) d += subpath(track.page, Math.max(a - H, 0), b - H, -view.scrollY, d !== '');
+  return d;
+}
+
+function trackPoint(track, L, view) {
+  const H = track.hero.total;
+  if (!track.page || L <= H) {
+    const p = pointAt(track.hero, L);
+    return { x: p.x, y: p.y + view.stageTop };
+  }
+  const p = pointAt(track.page, L - H);
+  return { x: p.x, y: p.y - view.scrollY };
+}
+
+const trackTotal = (track) => track.hero.total + (track.page?.total ?? 0);
+
+// Distancia de un punto a una caja (0 si está dentro)
+function distToBox(x, y, b) {
+  const dx = Math.max(b.left - x, 0, x - b.right);
+  const dy = Math.max(b.top - y, 0, y - b.bottom);
+  return Math.hypot(dx, dy);
+}
+
+// Carga y memoria de luz, igual para letras y bloques: sube rápido hacia la luz
+// que recibe, retiene el máximo `hold` s y luego se apaga en una curva suave
+// hasta la brasa. Devuelve el brillo a pintar, con el parpadeo aplicado.
+function updateEnergy(item, k, dt, flickerGain) {
+  if (k >= item.e) {
+    item.e += (k - item.e) * (1 - Math.exp(-14 * dt));
+    item.peak = item.e;
+    item.since = 0;
+    if (item.e > 0.3) item.visited = true;
+  } else {
+    item.since += dt;
+    const floor = item.visited ? CONFIG.residual : 0;
+    const fade = 1 - smoothstep(clamp01((item.since - CONFIG.hold) / CONFIG.fadeOut));
+    item.e = Math.max(k, floor + (item.peak - floor) * fade);
+  }
+  // El parpadeo solo afecta a la luz por encima de la brasa: lo ya descubierto no parpadea
+  const floor = item.visited ? Math.min(CONFIG.residual, item.e) : 0;
+  return floor + (item.e - floor) * flickerGain;
 }
 
 // Reparte la estela entre los segmentos; el 0 es el más cercano a la cabeza.
 // `offset` lleva signo: positivo si el haz avanza (estela por detrás en el recorrido),
 // negativo si retrocede (la estela queda por delante en el recorrido, detrás en el movimiento).
-function drawSegments(segs, lut, head, offset) {
+function drawSegments(segs, track, head, offset, view) {
   const n = segs.length;
   segs.forEach((el, i) => {
     const near = head - (i / n) * offset;
     const far = head - ((i + 1) / n) * offset;
-    el.setAttribute('d', subpath(lut, Math.min(near, far), Math.max(near, far)));
+    el.setAttribute('d', trackPath(track, Math.min(near, far), Math.max(near, far), view));
   });
 }
 
 // Dibuja el haz: solo existe la estela, lo recorrido antes vuelve a la oscuridad
-function drawBeam({ tail, glow }, lut, head, offset) {
-  drawSegments(tail, lut, head, offset * TAIL.length);
-  drawSegments(glow, lut, head, offset * GLOW.length);
+function drawBeam({ tail, glow }, track, head, offset, view) {
+  drawSegments(tail, track, head, offset * TAIL.length, view);
+  drawSegments(glow, track, head, offset * GLOW.length, view);
+}
+
+// Dónde está cada tabla en pantalla ahora mismo
+function currentView(stage) {
+  return { stageTop: stage.getBoundingClientRect().top, scrollY: window.scrollY };
 }
 
 export default function LightHero() {
@@ -154,24 +220,78 @@ export default function LightHero() {
   const hintRef = useRef(null);
   const ambientRef = useRef(null);
   const els = useRef({ tail: [], glow: [] });
-  const geomRef = useRef(null);
+  const geomRef = useRef(null);   // recorrido de la portada
+  const pageRef = useRef(null);   // recorrido por el resto de la página
   const lettersRef = useRef([]);
-  const headRef = useRef(0);
-  const tailRef = useRef(0); // longitud con signo de la estela
-  const activeRef = useRef(true);
+  const headRef = useRef(0);      // longitud de la cabeza sobre el recorrido completo
+  const tailRef = useRef(0);      // longitud con signo de la estela
   const seedRef = useRef(null);
   const measureRef = useRef(null);
   const [introDone, setIntroDone] = useState(false);
 
-  const { scrollYProgress } = useScroll({
-    target: sectionRef,
-    offset: ['start start', 'end end'],
-  });
+  const track = () => ({ hero: geomRef.current.lut, page: pageRef.current?.lut });
 
   // Medición: posiciones de las letras → trazado del hilo → tabla de puntos
   useLayoutEffect(() => {
     const stage = stageRef.current;
     const title = titleRef.current;
+
+    // Paradas y bloques iluminables del resto de la página, en coordenadas de documento
+    const measurePage = () => {
+      const g = geomRef.current;
+      if (!g) return;
+      const section = sectionRef.current;
+      const vh = window.innerHeight;
+      const scrollY = window.scrollY;
+      const start = section.offsetTop + section.offsetHeight - vh;
+      const box = (el) => {
+        const r = el.getBoundingClientRect();
+        return { left: r.left, right: r.right, top: r.top + scrollY, bottom: r.bottom + scrollY };
+      };
+
+      const stops = [...document.querySelectorAll('[data-beam-stop]')]
+        .map((el) => {
+          const b = box(el);
+          return { ...b, cy: (b.top + b.bottom) / 2, fs: parseFloat(getComputedStyle(el).fontSize) };
+        })
+        .filter((s) => s.bottom > s.top && s.top > start)
+        .sort((a, b) => a.cy - b.cy);
+
+      const prev = pageRef.current;
+      const prevLights = new Map((prev?.lights ?? []).map((l) => [l.el, l]));
+      const lights = [...document.querySelectorAll('[data-light]')].map((el) => {
+        const old = prevLights.get(el);
+        return {
+          el,
+          box: box(el),
+          e: old?.e ?? 0,
+          peak: old?.peak ?? 0,
+          since: old?.since ?? 0,
+          visited: old?.visited ?? false,
+          painted: old?.painted ?? -1,
+        };
+      });
+
+      const exit = pointAt(g.lut, g.lut.total);
+      const lut = generatePagePath(
+        stops,
+        { width: g.width, start: { x: exit.x, y: start + exit.y }, wobble: CONFIG.pathWobble },
+        seedRef.current ^ 0x2545f491
+      );
+      // Si la cabeza ya iba por la página, conservar su avance proporcional
+      const H = g.lut.total;
+      if (prev && headRef.current > H) {
+        headRef.current = H + ((headRef.current - H) / prev.lut.total) * lut.total;
+      }
+      pageRef.current = {
+        lut,
+        scrollMap: buildScrollMap(lut, CONFIG.pathHorizontal),
+        depth: buildDepthMap(lut),
+        start,
+        end: Math.max(start + 1, document.documentElement.scrollHeight - vh),
+        lights,
+      };
+    };
 
     const measure = () => {
       const rect = stage.getBoundingClientRect();
@@ -215,7 +335,10 @@ export default function LightHero() {
       const prev = geomRef.current;
       // Al redimensionar, conservar el punto del recorrido en tiempo, no en píxeles
       if (prev) {
-        headRef.current = lengthAtTime(lut, timeMap, timeAtLength(prev.lut, prev.timeMap, headRef.current));
+        const extra = headRef.current - prev.lut.total;
+        headRef.current = extra > 0
+          ? lut.total + extra
+          : lengthAtTime(lut, timeMap, timeAtLength(prev.lut, prev.timeMap, headRef.current));
         tailRef.current *= fontSize / prev.fontSize;
       }
       geomRef.current = {
@@ -226,14 +349,16 @@ export default function LightHero() {
         entryLen,
         entryU: timeAtLength(lut, timeMap, entryLen),
         fontSize,
+        width: rect.width,
         flickerNoise: prev?.flickerNoise ?? createNoise(mulberry32(seed ^ 0x5bd1e995)),
       };
       lettersRef.current = letters;
+      measurePage();
 
       // Aplicar el recorte en el mismo frame en que cambia el trazado; si no,
       // el navegador llega a pintar el hilo completo antes de que arranque el bucle
       if (!reduced) {
-        drawBeam(els.current, lut, headRef.current, tailRef.current);
+        drawBeam(els.current, track(), headRef.current, tailRef.current, currentView(stage));
       }
     };
 
@@ -241,22 +366,35 @@ export default function LightHero() {
     measure();
     if (!reduced) lettersRef.current.forEach((l) => applyLight(l.el, l.e));
 
+    // La portada se mide al cambiar su escenario; la página, al cambiar su altura
+    // (imágenes que cargan, fuentes) o la de la ventana (barra del navegador en móvil)
+    let pending = 0;
+    const remeasurePage = () => {
+      cancelAnimationFrame(pending);
+      pending = requestAnimationFrame(measurePage);
+    };
     const ro = new ResizeObserver(measure);
     ro.observe(stage);
+    const roPage = new ResizeObserver(remeasurePage);
+    roPage.observe(document.body);
+    window.addEventListener('resize', remeasurePage);
     document.fonts?.ready.then(measure);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      roPage.disconnect();
+      window.removeEventListener('resize', remeasurePage);
+      cancelAnimationFrame(pending);
+    };
   }, [reduced]);
 
-  // Pausar el bucle cuando la portada no está en pantalla
+  // Sin animación, todo el contenido se muestra con luz plena
   useEffect(() => {
-    const io = new IntersectionObserver(([entry]) => {
-      activeRef.current = entry.isIntersecting;
-    });
-    io.observe(sectionRef.current);
-    return () => io.disconnect();
-  }, []);
+    if (!reduced) return;
+    document.documentElement.style.setProperty('--light', '1');
+    return () => document.documentElement.style.removeProperty('--light');
+  }, [reduced]);
 
-  // Bucle de animación: avance del hilo + carga y descarga de luz en las letras
+  // Bucle de animación: avance del hilo + carga y descarga de luz en letras y bloques
   useEffect(() => {
     if (reduced) return;
     let last = performance.now();
@@ -273,14 +411,36 @@ export default function LightHero() {
       setIntroDone(true);
     };
 
-    const paint = (g, head, tail, dt, now, alpha) => {
-      const { lut, fontSize } = g;
-      const headEl = els.current.head;
+    // Progreso dentro de la portada (0–1)
+    const heroProgress = (scrollY) => {
+      const section = sectionRef.current;
+      const range = section.offsetHeight - window.innerHeight;
+      return range > 0 ? clamp01((scrollY - section.offsetTop) / range) : 0;
+    };
 
-      drawBeam(els.current, lut, head, tail);
+    // Dónde debería estar la cabeza para este scroll: en la portada manda el
+    // mapa de tiempo del nombre; después, el del recorrido por la página, sin
+    // dejar nunca que la cabeza salga de la banda visible de la pantalla
+    const targetFor = (g, p, scrollY) => {
+      if (!p || scrollY <= p.start) return lengthAtTime(g.lut, g.timeMap, heroProgress(scrollY));
+      const vh = window.innerHeight;
+      const v = clamp01((scrollY - p.start) / (p.end - p.start));
+      let L = lengthAtTime(p.lut, p.scrollMap, v);
+      const y = pointAt(p.lut, L).y - scrollY;
+      if (y > vh * CONFIG.viewBottom) L = Math.min(L, lengthAtDepth(p.lut, p.depth, scrollY + vh * CONFIG.viewBottom));
+      else if (y < vh * CONFIG.viewTop) L = Math.max(L, lengthAtDepth(p.lut, p.depth, scrollY + vh * CONFIG.viewTop));
+      return g.lut.total + L;
+    };
+
+    const paint = (g, p, head, tail, dt, now, alpha) => {
+      const headEl = els.current.head;
+      const t = { hero: g.lut, page: p?.lut };
+      const view = currentView(stageRef.current);
+
+      drawBeam(els.current, t, head, tail, view);
       svgRef.current.style.opacity = alpha.toFixed(3);
 
-      const hp = pointAt(lut, head);
+      const hp = trackPoint(t, head, view);
       const flicker = flickerAt(g.flickerNoise, now / 1000);
       const visible = head > 1 ? (flicker * alpha).toFixed(3) : '0';
       headEl.setAttribute('transform', `translate(${hp.x.toFixed(1)} ${hp.y.toFixed(1)}) scale(${(0.9 + 0.1 * flicker).toFixed(3)})`);
@@ -288,38 +448,36 @@ export default function LightHero() {
       ambientRef.current.style.transform = `translate3d(${hp.x}px, ${hp.y}px, 0) translate(-50%, -50%)`;
       ambientRef.current.style.opacity = visible;
 
-      const inner = fontSize * CONFIG.lightInner;
-      const reach = fontSize * CONFIG.lightReach;
       const lit = head > 1 && alpha > 0;
-      // Mismo factor de parpadeo para todas las letras: no altera el orden por distancia
+      // Mismo factor de parpadeo para todo: no altera el orden por distancia
       const flickerGain = 1 - (1 - flicker) * CONFIG.flickerLetters;
 
+      // Letras del nombre: punto 0 = cabeza del haz, en coordenadas del escenario
+      const inner = g.fontSize * CONFIG.lightInner;
+      const reach = g.fontSize * CONFIG.lightReach;
+      const hy = hp.y - view.stageTop;
       for (const letter of lettersRef.current) {
-        // Punto 0 = cabeza del haz. Luz plena hasta `inner`, caída suave hasta `reach`
-        const d = Math.hypot(hp.x - letter.x, hp.y - letter.y);
-        const t = clamp01((d - inner) / (reach - inner));
-        const k = lit ? alpha * (1 - smoothstep(t)) ** CONFIG.lightFalloff : 0;
-        if (k >= letter.e) {
-          // Carga: sube rápido hacia la luz que recibe y recuerda el máximo
-          letter.e += (k - letter.e) * (1 - Math.exp(-14 * dt));
-          letter.peak = letter.e;
-          letter.since = 0;
-          if (letter.e > 0.3) letter.visited = true;
-        } else {
-          // Memoria: retiene el máximo y después se apaga en una sola curva suave
-          // de duración fija, que arranca y termina sin saltos
-          letter.since += dt;
-          const floor = letter.visited ? CONFIG.residual : 0;
-          const fade = 1 - smoothstep(clamp01((letter.since - CONFIG.hold) / CONFIG.fadeOut));
-          letter.e = Math.max(k, floor + (letter.peak - floor) * fade);
-        }
-
-        // El parpadeo solo afecta a la luz por encima de la brasa: lo ya descubierto no parpadea
-        const floor = letter.visited ? Math.min(CONFIG.residual, letter.e) : 0;
-        const shown = floor + (letter.e - floor) * flickerGain;
+        const d = Math.hypot(hp.x - letter.x, hy - letter.y);
+        const f = clamp01((d - inner) / (reach - inner));
+        const k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
+        const shown = updateEnergy(letter, k, dt, flickerGain);
         if (Math.abs(shown - letter.painted) > 0.004) {
           applyLight(letter.el, shown);
           letter.painted = shown;
+        }
+      }
+
+      // Bloques de la página: misma luz, medida hasta el borde más cercano de cada caja
+      if (!p) return;
+      const docY = hp.y + view.scrollY;
+      for (const block of p.lights) {
+        const d = distToBox(hp.x, docY, block.box);
+        const f = clamp01((d - CONFIG.pageInner) / (CONFIG.pageReach - CONFIG.pageInner));
+        const k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
+        const shown = updateEnergy(block, k, dt, flickerGain);
+        if (Math.abs(shown - block.painted) > 0.004) {
+          block.el.style.setProperty('--light', shown.toFixed(3));
+          block.painted = shown;
         }
       }
     };
@@ -329,15 +487,16 @@ export default function LightHero() {
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       const g = geomRef.current;
-      if (!g || !activeRef.current) return;
-
-      const s = scrollYProgress.get();
+      if (!g) return;
+      const p = pageRef.current;
+      const scrollY = window.scrollY;
+      const s = heroProgress(scrollY);
 
       if (mode === null) {
         const section = sectionRef.current;
         const range = section.offsetHeight - window.innerHeight;
         restS = g.restU;
-        if (window.scrollY < 2 && range > 0) {
+        if (scrollY < 2 && range > 0) {
           // Colocar el scroll en el punto de reposo: deja recorrido por encima
           // para que el usuario pueda subir y devolver la luz a la oscuridad
           window.scrollTo(0, section.offsetTop + restS * range);
@@ -346,10 +505,10 @@ export default function LightHero() {
           headRef.current = g.entryLen;
           tailRef.current = 0;
         } else {
-          // Entrada a mitad de la portada: el haz aparece ya en su sitio, sin recorrer
+          // Entrada a mitad de página: el haz aparece ya en su sitio, sin recorrer
           // a toda velocidad el camino desde el principio
           finishIntro();
-          headRef.current = lengthAtTime(g.lut, g.timeMap, s);
+          headRef.current = targetFor(g, p, scrollY);
           tailRef.current = 0;
         }
       }
@@ -366,7 +525,8 @@ export default function LightHero() {
         // Si el usuario hace scroll durante la intro, toma el control
         if ((synced && Math.abs(s - restS) > 0.005) || introT >= 1) finishIntro();
       }
-      if (mode === 'free') target = lengthAtTime(g.lut, g.timeMap, s);
+      if (mode === 'free') target = targetFor(g, p, scrollY);
+      target = Math.min(target, trackTotal({ hero: g.lut, page: p?.lut }));
 
       const prevHead = headRef.current;
       headRef.current += (target - prevHead) * (1 - Math.exp(-CONFIG.follow * dt));
@@ -381,9 +541,9 @@ export default function LightHero() {
       const wanted = dir * Math.min(maxTail, Math.max(minTail, Math.abs(velocity) * CONFIG.tailTime));
       tailRef.current = prevTail + (wanted - prevTail) * (1 - Math.exp(-5 * dt));
 
-      paint(g, headRef.current, tailRef.current, dt, now, alpha);
+      paint(g, p, headRef.current, tailRef.current, dt, now, alpha);
 
-      const showHint = mode === 'free' && Math.abs(s - restS) < 0.02;
+      const showHint = mode === 'free' && Math.abs(s - restS) < 0.02 && (!p || scrollY < p.start);
       if (showHint !== hintShown) {
         hintShown = showHint;
         hintRef.current.style.opacity = showHint ? '1' : '0';
@@ -392,12 +552,15 @@ export default function LightHero() {
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [reduced, scrollYProgress]);
+  }, [reduced]);
 
   const tuneApi = TUNE && {
     targets: { CONFIG, LIGHT },
     defaults: TUNE_DEFAULTS,
-    repaint: () => lettersRef.current.forEach((l) => { l.painted = -1; }),
+    repaint: () => {
+      lettersRef.current.forEach((l) => { l.painted = -1; });
+      pageRef.current?.lights.forEach((l) => { l.painted = -1; });
+    },
     regenerate: () => measureRef.current?.(),
     setHeight: () => { sectionRef.current.style.height = `${CONFIG.scrollScreens * 100}vh`; },
     getSeed: () => seedRef.current,
@@ -414,137 +577,143 @@ export default function LightHero() {
   };
 
   return (
-    <section
-      id="hero"
-      ref={sectionRef}
-      className="relative bg-[#111113]"
-      style={{ height: reduced ? '100vh' : `${CONFIG.scrollScreens * 100}vh` }}
-    >
-      <a
-        href="#projects"
-        className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-30 focus:rounded-md focus:bg-[#f6ead6] focus:px-4 focus:py-2 focus:text-[#111113] focus:outline-none focus:ring-2 focus:ring-[#ffb560]"
-      >
-        Saltar a proyectos
-      </a>
+    <>
+      {/* Capas fijas de toda la página, por debajo del contenido: viñeta, luz
+          ambiental y haz. El haz recorre la portada y sigue bajando por el resto */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0"
+        style={{ background: 'radial-gradient(ellipse at 50% 45%, #18171a 0%, #111113 55%, #0b0b0c 100%)' }}
+      />
 
-      {TunePanel && (
-        <Suspense fallback={null}>
-          <TunePanel api={tuneApi} />
-        </Suspense>
+      {!reduced && (
+        <div
+          ref={ambientRef}
+          aria-hidden="true"
+          className="pointer-events-none fixed left-0 top-0 h-[70vmax] w-[70vmax] rounded-full will-change-transform"
+          style={{ opacity: 0, background: 'radial-gradient(circle, rgba(255,150,60,0.09) 0%, rgba(255,150,60,0.03) 35%, transparent 62%)' }}
+        />
       )}
 
-      <div
-        ref={stageRef}
-        className="sticky top-0 flex h-screen flex-col items-center justify-center overflow-hidden px-4"
-      >
-        {/* Viñeta: el espacio se hunde hacia los bordes */}
-        <div
-          className="pointer-events-none absolute inset-0"
-          style={{ background: 'radial-gradient(ellipse at 50% 45%, #18171a 0%, #111113 55%, #0b0b0c 100%)' }}
-        />
+      {/* Misma altura que el escenario (100vh) para que sus coordenadas coincidan también en móvil */}
+      <svg ref={svgRef} className="pointer-events-none fixed left-0 top-0 h-screen w-full" aria-hidden="true">
+        <defs>
+          <radialGradient id="lt-head">
+            <stop offset="0%" stopColor="#ffd9a6" stopOpacity="1" />
+            <stop offset="12%" stopColor="#ffc27a" stopOpacity="0.9" />
+            <stop offset="40%" stopColor="#ff9a3c" stopOpacity="0.22" />
+            <stop offset="100%" stopColor="#ff9a3c" stopOpacity="0" />
+          </radialGradient>
+          {/* Región fija en coordenadas de pantalla: la del grupo cambia cada frame y recortaría el halo */}
+          <filter id="lt-blur" filterUnits="userSpaceOnUse" x="-5%" y="-5%" width="110%" height="110%">
+            <feGaussianBlur stdDeviation="6" />
+          </filter>
+        </defs>
 
-        {/* Luz ambiental que acompaña a la cabeza del hilo */}
         {!reduced && (
-          <div
-            ref={ambientRef}
-            className="pointer-events-none absolute left-0 top-0 h-[70vmax] w-[70vmax] rounded-full will-change-transform"
-            style={{ opacity: 0, background: 'radial-gradient(circle, rgba(255,150,60,0.09) 0%, rgba(255,150,60,0.03) 35%, transparent 62%)' }}
-          />
+          <>
+            {/* Un único desenfoque para todo el halo: las uniones entre tramos se funden */}
+            <g filter="url(#lt-blur)" fill="none" stroke="#ff9a3c" strokeLinecap="butt" strokeLinejoin="round">
+              {Array.from({ length: GLOW.segments }, (_, i) => (
+                <path
+                  key={i}
+                  ref={(el) => { els.current.glow[i] = el; }}
+                  opacity={segmentOpacity(GLOW, i)}
+                  strokeWidth={segmentWidth(GLOW, i)}
+                />
+              ))}
+            </g>
+            {/* Extremos planos: un extremo redondeado marcaría cada unión como un punto */}
+            <g fill="none" stroke="#ffb560" strokeLinecap="butt" strokeLinejoin="round">
+              {Array.from({ length: TAIL.segments }, (_, i) => (
+                <path
+                  key={i}
+                  ref={(el) => { els.current.tail[i] = el; }}
+                  opacity={segmentOpacity(TAIL, i)}
+                  strokeWidth={segmentWidth(TAIL, i)}
+                />
+              ))}
+            </g>
+            <g ref={(el) => { els.current.head = el; }} style={{ opacity: 0 }}>
+              <circle r="34" fill="url(#lt-head)" />
+              <circle r="2.4" fill="#ffd29a" />
+            </g>
+          </>
+        )}
+      </svg>
+
+      <section
+        id="hero"
+        ref={sectionRef}
+        className="relative"
+        style={{ height: reduced ? '100vh' : `${CONFIG.scrollScreens * 100}vh` }}
+      >
+        <a
+          href="#projects"
+          className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-30 focus:rounded-md focus:bg-[#f6ead6] focus:px-4 focus:py-2 focus:text-[#111113] focus:outline-none focus:ring-2 focus:ring-[#ffb560]"
+        >
+          Saltar a proyectos
+        </a>
+
+        {TunePanel && (
+          <Suspense fallback={null}>
+            <TunePanel api={tuneApi} />
+          </Suspense>
         )}
 
-        <svg ref={svgRef} className="pointer-events-none absolute inset-0 h-full w-full" aria-hidden="true">
-          <defs>
-            <radialGradient id="lt-head">
-              <stop offset="0%" stopColor="#ffd9a6" stopOpacity="1" />
-              <stop offset="12%" stopColor="#ffc27a" stopOpacity="0.9" />
-              <stop offset="40%" stopColor="#ff9a3c" stopOpacity="0.22" />
-              <stop offset="100%" stopColor="#ff9a3c" stopOpacity="0" />
-            </radialGradient>
-            {/* Región fija en coordenadas de pantalla: la del grupo cambia cada frame y recortaría el halo */}
-            <filter id="lt-blur" filterUnits="userSpaceOnUse" x="-5%" y="-5%" width="110%" height="110%">
-              <feGaussianBlur stdDeviation="6" />
-            </filter>
-          </defs>
+        <div
+          ref={stageRef}
+          className="sticky top-0 flex h-screen flex-col items-center justify-center overflow-hidden px-4"
+        >
+          <div className="relative z-10 text-center">
+            <h1
+              ref={titleRef}
+              className="font-extralight leading-[1.05] tracking-tight"
+              style={{ fontSize: 'clamp(3.5rem, 11vw, 10rem)', color: LIT_COLOR }}
+            >
+              <span className="sr-only">Abraham Díaz</span>
+              <span aria-hidden="true">
+                {NAME.map((word, w) => (
+                  <span key={word}>
+                    <span data-word className="inline-block whitespace-nowrap">
+                      {[...word].map((ch, i) => (
+                        <span key={i} data-letter className="inline-block">
+                          {ch}
+                        </span>
+                      ))}
+                    </span>
+                    {w < NAME.length - 1 && ' '}
+                  </span>
+                ))}
+              </span>
+            </h1>
+
+            <p
+              className={`mx-auto mt-8 max-w-md text-balance text-base font-light leading-relaxed tracking-wide text-[#c2a37b] transition-opacity duration-1000 md:text-lg ${
+                introDone || reduced ? 'opacity-100' : 'opacity-0'
+              }`}
+            >
+              Full Stack Developer. Backend, tooling y sistemas con IA.
+            </p>
+          </div>
 
           {!reduced && (
-            <>
-              {/* Un único desenfoque para todo el halo: las uniones entre tramos se funden */}
-              <g filter="url(#lt-blur)" fill="none" stroke="#ff9a3c" strokeLinecap="butt" strokeLinejoin="round">
-                {Array.from({ length: GLOW.segments }, (_, i) => (
-                  <path
-                    key={i}
-                    ref={(el) => { els.current.glow[i] = el; }}
-                    opacity={segmentOpacity(GLOW, i)}
-                    strokeWidth={segmentWidth(GLOW, i)}
-                  />
-                ))}
-              </g>
-              {/* Extremos planos: un extremo redondeado marcaría cada unión como un punto */}
-              <g fill="none" stroke="#ffb560" strokeLinecap="butt" strokeLinejoin="round">
-                {Array.from({ length: TAIL.segments }, (_, i) => (
-                  <path
-                    key={i}
-                    ref={(el) => { els.current.tail[i] = el; }}
-                    opacity={segmentOpacity(TAIL, i)}
-                    strokeWidth={segmentWidth(TAIL, i)}
-                  />
-                ))}
-              </g>
-              <g ref={(el) => { els.current.head = el; }} style={{ opacity: 0 }}>
-                <circle r="34" fill="url(#lt-head)" />
-                <circle r="2.4" fill="#ffd29a" />
-              </g>
-            </>
+            <p
+              ref={hintRef}
+              className="absolute bottom-10 left-1/2 -translate-x-1/2 whitespace-nowrap text-xs uppercase tracking-[0.3em] text-[#a69d92] opacity-0 transition-opacity duration-700"
+            >
+              Desliza para seguir la luz
+            </p>
           )}
-        </svg>
-
-        <div className="relative z-10 text-center">
-          <h1
-            ref={titleRef}
-            className="font-extralight leading-[1.05] tracking-tight"
-            style={{ fontSize: 'clamp(3.5rem, 11vw, 10rem)', color: LIT_COLOR }}
-          >
-            <span className="sr-only">Abraham Díaz</span>
-            <span aria-hidden="true">
-              {NAME.map((word, w) => (
-                <span key={word}>
-                  <span data-word className="inline-block whitespace-nowrap">
-                    {[...word].map((ch, i) => (
-                      <span key={i} data-letter className="inline-block">
-                        {ch}
-                      </span>
-                    ))}
-                  </span>
-                  {w < NAME.length - 1 && ' '}
-                </span>
-              ))}
-            </span>
-          </h1>
-
-          <p
-            className={`mx-auto mt-8 max-w-md text-balance text-base font-light leading-relaxed tracking-wide text-[#c2a37b] transition-opacity duration-1000 md:text-lg ${
-              introDone || reduced ? 'opacity-100' : 'opacity-0'
-            }`}
-          >
-            Full Stack Developer. Backend, tooling y sistemas con IA.
-          </p>
         </div>
+      </section>
 
-        {!reduced && (
-          <p
-            ref={hintRef}
-            className="absolute bottom-10 left-1/2 -translate-x-1/2 whitespace-nowrap text-xs uppercase tracking-[0.3em] text-[#a69d92] opacity-0 transition-opacity duration-700"
-          >
-            Desliza para seguir la luz
-          </p>
-        )}
-
-        {/* Grano: textura industrial apenas perceptible */}
-        <div
-          className="pointer-events-none absolute inset-0 opacity-[0.045]"
-          style={{ backgroundImage: GRAIN }}
-        />
-      </div>
-    </section>
+      {/* Grano: textura industrial apenas perceptible, sobre toda la página */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-30 opacity-[0.045]"
+        style={{ backgroundImage: GRAIN }}
+      />
+    </>
   );
 }

@@ -37,7 +37,7 @@ export function createNoise(rand) {
 }
 
 // Puntos clave: entrada → cada palabra en orden → gesto entre palabras → salida
-function buildKeyPoints(words, { width, height, fontSize: fs }, rand) {
+function buildKeyPoints(words, { width, height, fontSize: fs, exitY = 0.66 }, rand) {
   const r = (a, b) => lerp(a, b, rand());
   const first = words[0][0];
   const last = words[words.length - 1].at(-1);
@@ -71,8 +71,8 @@ function buildKeyPoints(words, { width, height, fontSize: fs }, rand) {
   });
 
   pts.push({ x: last.x + r(0.5, 1) * fs, y: last.y + r(-0.5, 0.6) * fs });
-  if (rand() < 0.6) pts.push({ x: r(width * 0.35, width * 0.98), y: height + fs * 1.5 });
-  else pts.push({ x: width + fs * 1.5, y: r(Math.max(last.y + fs, height * 0.55), height) });
+  // Salida: el haz no abandona la pantalla, se queda en el punto donde continúa por la página
+  pts.push({ x: r(width * 0.62, width * 0.9), y: height * exitY });
 
   return pts;
 }
@@ -95,7 +95,7 @@ function crPoint(p0, p1, p2, p3, u) {
   return mix(b1, b2, t1, t2);
 }
 
-function sampleCurve(pts) {
+export function sampleCurve(pts) {
   const reflect = (a, b) => ({ x: 2 * a.x - b.x, y: 2 * a.y - b.y });
   const ext = [reflect(pts[0], pts[1]), ...pts, reflect(pts.at(-1), pts.at(-2))];
   const out = [];
@@ -108,7 +108,7 @@ function sampleCurve(pts) {
 }
 
 // Redistribuye la polilínea con puntos equidistantes
-function resample(pts, step) {
+export function resample(pts, step) {
   const out = [{ ...pts[0] }];
   let need = step;
   for (let i = 1; i < pts.length; i++) {
@@ -129,7 +129,7 @@ function resample(pts, step) {
 }
 
 // Desplaza cada punto en perpendicular: ondulación amplia + leve temblor de pulso
-function displace(pts, fs, noise) {
+export function displace(pts, fs, noise) {
   let s = 0;
   return pts.map((p, i) => {
     const a = pts[Math.max(0, i - 1)];
@@ -261,4 +261,86 @@ export function lengthAtTime(lut, T, u) {
   if (lo === 0) return 0;
   const span = T[lo] - T[lo - 1] || 1;
   return Math.min(((lo - 1) + (target - T[lo - 1]) / span) * lut.step, lut.total);
+}
+
+// ---------------------------------------------------------------------------
+// Recorrido por el resto de la página
+//
+// Arranca donde termina el de la portada y baja en zigzag atravesando cada
+// parada (títulos, tarjetas…) de lado a lado, alternando el sentido según
+// desde dónde llega. Las coordenadas son de documento, no de pantalla.
+
+/**
+ * `stops`: paradas ordenadas de arriba abajo, cada una con su caja en el
+ * documento (`left`, `right`, `cy`) y el tamaño de su letra (`fs`).
+ */
+export function generatePagePath(stops, { width, start, wobble }, seed) {
+  const rand = mulberry32(seed);
+  const noise = createNoise(rand);
+  const r = (a, b) => lerp(a, b, rand());
+  // Margen con los bordes: la ondulación no debe sacar la cabeza de la pantalla
+  const margin = Math.max(36, width * 0.05) + wobble * 0.2;
+  const cx = (x) => clamp(x, margin, width - margin);
+  const pts = [{ ...start }];
+  let prev = start;
+
+  for (const s of stops) {
+    const pad = s.fs * r(0.5, 1.1);
+    const ltr = prev.x < (s.left + s.right) / 2;
+    const x0 = cx(ltr ? s.left - pad : s.right + pad);
+    const x1 = cx(ltr ? s.right + pad : s.left - pad);
+    const keys = Math.max(2, Math.round(Math.abs(x1 - x0) / (s.fs * 2.5)) + 1);
+    for (let k = 0; k < keys; k++) {
+      const span = (x1 - x0) / (keys - 1);
+      const jitter = k > 0 && k < keys - 1 ? r(-0.2, 0.2) * span : 0;
+      pts.push({ x: x0 + span * k + jitter, y: s.cy + r(-0.3, 0.3) * s.fs });
+    }
+    prev = pts.at(-1);
+  }
+
+  // Los giros de la curva se abren más allá de los puntos clave: tope final con los bordes
+  const edge = Math.max(24, width * 0.04);
+  const curve = displace(resample(sampleCurve(pts), STEP), wobble, noise)
+    .map((p) => ({ x: clamp(p.x, edge, width - edge), y: p.y }));
+  return toLUT(resample(curve, STEP));
+}
+
+/**
+ * Cuánto scroll cuesta cada tramo: lo que baja más una parte de lo que se
+ * desplaza en horizontal, para que cruzar un título no sea un latigazo.
+ * Normalizado a [0, 1], mismo formato que `buildTimeMap`.
+ */
+export function buildScrollMap(lut, horizontal) {
+  const T = new Float32Array(lut.n + 1);
+  for (let i = 1; i <= lut.n; i++) {
+    const dx = Math.abs(lut.xs[i] - lut.xs[i - 1]);
+    const dy = Math.abs(lut.ys[i] - lut.ys[i - 1]);
+    T[i] = T[i - 1] + dy + horizontal * dx + 0.05;
+  }
+  const end = T[lut.n] || 1;
+  for (let i = 0; i <= lut.n; i++) T[i] /= end;
+  return T;
+}
+
+/** Altura máxima alcanzada hasta cada punto: permite buscar por altura aunque la curva ondule. */
+export function buildDepthMap(lut) {
+  const D = new Float32Array(lut.n + 1);
+  let max = -Infinity;
+  for (let i = 0; i <= lut.n; i++) {
+    max = Math.max(max, lut.ys[i]);
+    D[i] = max;
+  }
+  return D;
+}
+
+/** Primera longitud del recorrido que llega a la altura `y`. */
+export function lengthAtDepth(lut, D, y) {
+  let lo = 0;
+  let hi = lut.n;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (D[mid] < y) lo = mid + 1;
+    else hi = mid;
+  }
+  return Math.min(lo * lut.step, lut.total);
 }

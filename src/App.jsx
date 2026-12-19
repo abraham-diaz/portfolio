@@ -6,23 +6,26 @@ import Footer from './components/Footer.jsx';
 import { useLenis } from './hooks/useLenis';
 import { LenisContext } from './contexts/LenisContext';
 
-// Prototipo de la portada "hilo de luz". El header queda fuera mientras se
-// valida la apertura: el brief pide oscuridad sin elementos que compitan.
+// Una sola superficie oscura para toda la página: el haz de luz nace en la
+// portada y sigue bajando por el contenido. Las secciones van por encima de
+// las capas fijas del haz (relative), sin fondo propio que lo tape.
 function App() {
   const lenis = useLenis();
 
   return (
     <LenisContext.Provider value={lenis}>
-      <div className="min-h-screen bg-gray-50 dark:bg-gray-900">
+      <div className="min-h-screen bg-[#111113] font-sans">
         <LightHero />
 
-        <section id="skills">
-          <TechSkills />
-        </section>
+        <main className="relative">
+          <section id="skills">
+            <TechSkills />
+          </section>
 
-        <section id="projects">
-          <Projects />
-        </section>
+          <section id="projects">
+            <Projects />
+          </section>
+        </main>
 
         <Footer />
       </div>
