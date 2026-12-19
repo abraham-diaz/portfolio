@@ -20,6 +20,7 @@ export const TUNE_PARAMS = [
   { group: 'Memoria', label: 'Retención (s)', path: 'CONFIG.hold', min: 0, max: 3, step: 0.05, effect: 'live' },
   { group: 'Memoria', label: 'Duración del apagado (s)', path: 'CONFIG.fadeOut', min: 0.1, max: 5, step: 0.05, effect: 'live' },
   { group: 'Memoria', label: 'Brasa permanente', path: 'CONFIG.residual', min: 0, max: 0.5, step: 0.01, effect: 'live' },
+  { group: 'Memoria', label: 'Brasa del contenido', path: 'CONFIG.pageResidual', min: 0.3, max: 1, step: 0.01, effect: 'live' },
 
   { group: 'Haz', label: 'Estela: historia (s)', path: 'CONFIG.tailTime', min: 0, max: 2, step: 0.05, effect: 'live' },
   { group: 'Haz', label: 'Estela mínima', path: 'CONFIG.tailMin', min: 0, max: 5, step: 0.1, effect: 'live' },

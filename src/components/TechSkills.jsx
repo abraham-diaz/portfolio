@@ -1,3 +1,4 @@
+import LitHeading from './LitHeading';
 import { ReactIcon, ViteIcon, TailwindIcon, JavaScriptIcon, NodeIcon, TypeScriptIcon, ExpressIcon, PrismaIcon, PythonIcon, MySQLIcon, DockerIcon, GitIcon, PostgreSQLIcon } from './TechIcons';
 
 const skills = [
@@ -23,24 +24,24 @@ const skillsByCategory = categoryOrder.map((cat) => ({
   skills: skills.filter((s) => s.category === cat),
 }));
 
-// data-beam-stop: el haz cruza este elemento de lado a lado.
+// data-beam-stop: el haz cruza este elemento de lado a lado (LitHeading ya lo lleva).
 // data-light: el elemento se ilumina cuando el haz pasa cerca.
 export default function TechSkills() {
   return (
     <div className="px-6 pb-32 pt-12 md:pb-40 md:pt-16">
       <div className="mx-auto max-w-5xl">
         <header className="mb-16 text-center md:mb-20">
-          <h2 data-beam-stop data-light className="lit-title text-4xl font-extralight tracking-tight md:text-6xl">
+          <LitHeading className="text-4xl font-extralight tracking-tight md:text-6xl">
             Tecnologías
-          </h2>
-          <p data-light className="lit mt-4 text-base font-light tracking-wide md:text-lg">
+          </LitHeading>
+          <LitHeading as="p" className="mt-4 text-base font-light tracking-wide md:text-lg">
             Herramientas con las que trabajo
-          </p>
+          </LitHeading>
         </header>
 
-        <div data-beam-stop className="grid grid-cols-2 gap-x-6 gap-y-12 sm:grid-cols-3 lg:grid-cols-5">
+        <div className="grid grid-cols-2 gap-x-6 gap-y-12 sm:grid-cols-3 lg:grid-cols-5">
           {skillsByCategory.map((group) => (
-            <div key={group.label}>
+            <div key={group.label} data-beam-stop>
               <h3 data-light className="lit-muted mb-4 text-xs font-medium uppercase tracking-[0.25em]">
                 {group.label}
               </h3>

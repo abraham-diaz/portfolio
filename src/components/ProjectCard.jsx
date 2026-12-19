@@ -1,3 +1,5 @@
+import LitHeading from './LitHeading';
+
 // Proyecto: imagen y texto lado a lado, alternando el lado en cada tarjeta para
 // que el haz baje en zigzag. El borde, la imagen y cada texto se iluminan por
 // separado según lo cerca que pase el haz.
@@ -26,9 +28,9 @@ export default function ProjectCard({ project, flip }) {
       </div>
 
       <div className="flex flex-col justify-center gap-6 p-8 md:p-12">
-        <h3 data-beam-stop data-light className="lit-title text-3xl font-light leading-tight tracking-tight md:text-4xl">
+        <LitHeading as="h3" className="text-3xl font-light leading-tight tracking-tight md:text-4xl">
           {project.title}
-        </h3>
+        </LitHeading>
 
         <p data-light className="lit text-base font-light leading-relaxed md:text-lg">
           {project.description}

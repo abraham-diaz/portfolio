@@ -1,3 +1,4 @@
+import LitHeading from './LitHeading';
 import ProjectCard from './ProjectCard';
 
 const projects = [
@@ -40,12 +41,12 @@ export default function Projects() {
     <div className="px-6 pb-32 md:pb-40">
       <div className="mx-auto max-w-6xl">
         <header className="mb-16 text-center md:mb-24">
-          <h2 data-beam-stop data-light className="lit-title text-4xl font-extralight tracking-tight md:text-6xl">
+          <LitHeading className="text-4xl font-extralight tracking-tight md:text-6xl">
             Proyectos
-          </h2>
-          <p data-light className="lit mt-4 text-base font-light tracking-wide md:text-lg">
+          </LitHeading>
+          <LitHeading as="p" className="mt-4 text-base font-light tracking-wide md:text-lg">
             Algunos de mis trabajos recientes
-          </p>
+          </LitHeading>
         </header>
 
         <div className="flex flex-col gap-20 md:gap-32">

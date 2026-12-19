@@ -43,12 +43,13 @@ const CONFIG = {
   hold: 3,              // segundos que la letra mantiene su brillo cuando la luz se aleja
   fadeOut: 2.35,        // segundos que dura el apagado completo tras la retención (curva suave)
   residual: 0.2,        // brasa permanente (0–1) en letras ya descubiertas; 0 = vuelven a la oscuridad
+  pageResidual: 0.5,    // brasa de todo lo que hay bajo la portada: más alta que la del nombre para que se siga leyendo
   follow: 4.7,          // suavizado de la cabeza respecto al scroll (más alto = más inmediato)
   linger: 2.5,          // cuánto se demora la luz al pasar por el nombre (0 = velocidad uniforme)
   flicker: 0.45,        // profundidad del parpadeo de la luz (0 = luz estable)
   // Resto de la página: el haz sigue bajando por títulos y tarjetas
-  pageInner: 40,        // px: dentro de este radio un bloque recibe luz plena
-  pageReach: 260,       // px: a partir de aquí no le llega luz
+  pageInner: 30,        // px: dentro de este radio un bloque recibe luz plena
+  pageReach: 150,       // px: a partir de aquí no le llega luz
   pathHorizontal: 0.45, // cuánto scroll cuesta cruzar en horizontal (0 = solo cuenta lo que baja)
   pathWobble: 70,       // ondulación del recorrido por la página
   viewTop: 0.12,        // la cabeza nunca sube de esta altura de pantalla…
@@ -171,7 +172,7 @@ function distToBox(x, y, b) {
 // Carga y memoria de luz, igual para letras y bloques: sube rápido hacia la luz
 // que recibe, retiene el máximo `hold` s y luego se apaga en una curva suave
 // hasta la brasa. Devuelve el brillo a pintar, con el parpadeo aplicado.
-function updateEnergy(item, k, dt, flickerGain) {
+function updateEnergy(item, k, dt, flickerGain, residual = CONFIG.residual) {
   if (k >= item.e) {
     item.e += (k - item.e) * (1 - Math.exp(-14 * dt));
     item.peak = item.e;
@@ -179,12 +180,12 @@ function updateEnergy(item, k, dt, flickerGain) {
     if (item.e > 0.3) item.visited = true;
   } else {
     item.since += dt;
-    const floor = item.visited ? CONFIG.residual : 0;
+    const floor = item.visited ? residual : 0;
     const fade = 1 - smoothstep(clamp01((item.since - CONFIG.hold) / CONFIG.fadeOut));
     item.e = Math.max(k, floor + (item.peak - floor) * fade);
   }
   // El parpadeo solo afecta a la luz por encima de la brasa: lo ya descubierto no parpadea
-  const floor = item.visited ? Math.min(CONFIG.residual, item.e) : 0;
+  const floor = item.visited ? Math.min(residual, item.e) : 0;
   return floor + (item.e - floor) * flickerGain;
 }
 
@@ -250,13 +251,25 @@ export default function LightHero() {
         return { left: r.left, right: r.right, top: r.top + scrollY, bottom: r.bottom + scrollY };
       };
 
+      // Paradas que comparten altura (los grupos de una misma fila) se cruzan de una sola pasada
       const stops = [...document.querySelectorAll('[data-beam-stop]')]
-        .map((el) => {
-          const b = box(el);
-          return { ...b, cy: (b.top + b.bottom) / 2, fs: parseFloat(getComputedStyle(el).fontSize) };
-        })
+        .map((el) => ({ ...box(el), fs: parseFloat(getComputedStyle(el).fontSize) }))
         .filter((s) => s.bottom > s.top && s.top > start)
-        .sort((a, b) => a.cy - b.cy);
+        .sort((a, b) => a.top - b.top)
+        .reduce((rows, s) => {
+          const row = rows.at(-1);
+          if (row && s.top < row.bottom && row.top < s.bottom) {
+            Object.assign(row, {
+              left: Math.min(row.left, s.left),
+              right: Math.max(row.right, s.right),
+              top: Math.min(row.top, s.top),
+              bottom: Math.max(row.bottom, s.bottom),
+              fs: Math.max(row.fs, s.fs),
+            });
+          } else rows.push({ ...s });
+          return rows;
+        }, [])
+        .map((s) => ({ ...s, cy: (s.top + s.bottom) / 2 }));
 
       const prev = pageRef.current;
       const prevLights = new Map((prev?.lights ?? []).map((l) => [l.el, l]));
@@ -272,6 +285,28 @@ export default function LightHero() {
           painted: old?.painted ?? -1,
         };
       });
+
+      // Letras de los títulos (LitHeading): se encienden una a una como las del nombre
+      const prevLetters = new Map((prev?.letters ?? []).map((l) => [l.el, l]));
+      const letters = [...document.querySelectorAll('[data-lit-letters]')].flatMap((heading) => {
+        const fontSize = parseFloat(getComputedStyle(heading).fontSize);
+        return [...heading.querySelectorAll('[data-letter]')].map((el) => {
+          const r = el.getBoundingClientRect();
+          const old = prevLetters.get(el);
+          return {
+            el,
+            x: r.left + r.width / 2,
+            y: r.top + scrollY + r.height * 0.55,
+            fontSize,
+            e: old?.e ?? 0,
+            peak: old?.peak ?? 0,
+            since: old?.since ?? 0,
+            visited: old?.visited ?? false,
+            painted: -1,
+          };
+        });
+      });
+      if (!reduced) letters.forEach((l) => applyLight(l.el, l.e));
 
       const exit = pointAt(g.lut, g.lut.total);
       const lut = generatePagePath(
@@ -291,6 +326,7 @@ export default function LightHero() {
         start,
         end: Math.max(start + 1, document.documentElement.scrollHeight - vh),
         lights,
+        letters,
       };
     };
 
@@ -489,14 +525,35 @@ export default function LightHero() {
         }
       }
 
-      // Bloques de la página: misma luz, medida hasta el borde más cercano de cada caja
       if (!p) return;
       const docY = hp.y + view.scrollY;
+
+      // Red de seguridad: lo que la cabeza ya ha dejado atrás al bajar recibe al
+      // menos la luz de la brasa, aunque el haz no haya pasado justo al lado
+      const ember = lit ? CONFIG.pageResidual : 0;
+
+      // Títulos de la página: misma luz que el nombre, con radios según su propia letra
+      for (const letter of p.letters) {
+        const d = Math.hypot(hp.x - letter.x, docY - letter.y);
+        const li = letter.fontSize * CONFIG.lightInner;
+        const lr = letter.fontSize * CONFIG.lightReach;
+        const f = clamp01((d - li) / (lr - li));
+        let k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
+        if (docY > letter.y + letter.fontSize) k = Math.max(k, ember);
+        const shown = updateEnergy(letter, k, dt, flickerGain, CONFIG.pageResidual);
+        if (Math.abs(shown - letter.painted) > 0.004) {
+          applyLight(letter.el, shown);
+          letter.painted = shown;
+        }
+      }
+
+      // Bloques de la página: misma luz, medida hasta el borde más cercano de cada caja
       for (const block of p.lights) {
         const d = distToBox(hp.x, docY, block.box);
         const f = clamp01((d - CONFIG.pageInner) / (CONFIG.pageReach - CONFIG.pageInner));
-        const k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
-        const shown = updateEnergy(block, k, dt, flickerGain);
+        let k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
+        if (docY > block.box.bottom) k = Math.max(k, ember);
+        const shown = updateEnergy(block, k, dt, flickerGain, CONFIG.pageResidual);
         if (Math.abs(shown - block.painted) > 0.004) {
           block.el.style.setProperty('--light', shown.toFixed(3));
           block.painted = shown;
@@ -582,6 +639,7 @@ export default function LightHero() {
     repaint: () => {
       lettersRef.current.forEach((l) => { l.painted = -1; });
       pageRef.current?.lights.forEach((l) => { l.painted = -1; });
+      pageRef.current?.letters.forEach((l) => { l.painted = -1; });
     },
     regenerate: () => measureRef.current?.(),
     setHeight: () => { sectionRef.current.style.height = `${CONFIG.scrollScreens * 100}vh`; },
