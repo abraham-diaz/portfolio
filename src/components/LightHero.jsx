@@ -14,6 +14,7 @@ import {
   buildScrollMap,
   buildDepthMap,
   lengthAtDepth,
+  spliceLUT,
 } from '../lib/threadGeometry';
 
 const NAME = ['Abraham', 'Díaz'];
@@ -238,8 +239,10 @@ export default function LightHero() {
     const stage = stageRef.current;
     const title = titleRef.current;
 
-    // Paradas y bloques iluminables del resto de la página, en coordenadas de documento
-    const measurePage = () => {
+    // Paradas y bloques iluminables del resto de la página, en coordenadas de documento.
+    // `full`: rehacer todo el recorrido (cambió la portada o su forma); si no, solo
+    // cambió la altura de la página y se conserva lo ya recorrido.
+    const measurePage = (full = false) => {
       const g = geomRef.current;
       if (!g) return;
       const section = sectionRef.current;
@@ -308,16 +311,31 @@ export default function LightHero() {
       });
       if (!reduced) letters.forEach((l) => applyLight(l.el, l.e));
 
-      const exit = pointAt(g.lut, g.lut.total);
-      const lut = generatePagePath(
-        stops,
-        { width: g.width, start: { x: exit.x, y: start + exit.y }, wobble: CONFIG.pathWobble },
-        seedRef.current ^ 0x2545f491
-      );
-      // Si la cabeza ya iba por la página, conservar su avance proporcional
       const H = g.lut.total;
-      if (prev && headRef.current > H) {
-        headRef.current = H + ((headRef.current - H) / prev.lut.total) * lut.total;
+      const headL = headRef.current - H;
+      const seed = seedRef.current ^ 0x2545f491;
+      let lut;
+      let hold = null;
+      if (prev && headL > 0 && prev.width === g.width && !full) {
+        // La cabeza ya iba por la página y cambia la altura (se despliega un proyecto,
+        // carga una imagen…): lo recorrido hasta la cabeza no se toca, así que cabeza
+        // y estela se quedan quietas. Solo se rehace el camino que queda por delante,
+        // desde la cabeza y en su misma dirección. La diferencia con lo que pide el
+        // scroll se disuelve al volver a desplazarse (ver targetFor).
+        const cut = Math.floor(headL / prev.lut.step);
+        const from = { x: prev.lut.xs[cut], y: prev.lut.ys[cut] };
+        const back = pointAt(prev.lut, Math.max(0, cut * prev.lut.step - 30));
+        const len = Math.hypot(from.x - back.x, from.y - back.y) || 1;
+        const heading = { x: (from.x - back.x) / len, y: (from.y - back.y) / len };
+        const ahead = stops.filter((s) => s.cy > from.y + s.fs);
+        const next = generatePagePath(ahead, { width: g.width, start: from, wobble: CONFIG.pathWobble, heading }, seed + cut);
+        lut = spliceLUT(prev.lut, headL, next);
+        hold = { length: headL, scrollY };
+      } else {
+        const exit = pointAt(g.lut, g.lut.total);
+        lut = generatePagePath(stops, { width: g.width, start: { x: exit.x, y: start + exit.y }, wobble: CONFIG.pathWobble }, seed);
+        // Cambio de ancho (girar el móvil…): el recorrido es otro, conservar el avance proporcional
+        if (prev && headL > 0) headRef.current = H + (headL / prev.lut.total) * lut.total;
       }
       pageRef.current = {
         lut,
@@ -327,6 +345,8 @@ export default function LightHero() {
         end: Math.max(start + 1, document.documentElement.scrollHeight - vh),
         lights,
         letters,
+        hold,
+        width: g.width,
       };
     };
 
@@ -390,7 +410,7 @@ export default function LightHero() {
         flickerNoise: prev?.flickerNoise ?? createNoise(mulberry32(seed ^ 0x5bd1e995)),
       };
       lettersRef.current = letters;
-      measurePage();
+      measurePage(true);
 
       // Aplicar el recorte en el mismo frame en que cambia el trazado; si no,
       // el navegador llega a pintar el hilo completo antes de que arranque el bucle
@@ -408,7 +428,7 @@ export default function LightHero() {
     let pending = 0;
     const remeasurePage = () => {
       cancelAnimationFrame(pending);
-      pending = requestAnimationFrame(measurePage);
+      pending = requestAnimationFrame(() => measurePage());
     };
     const ro = new ResizeObserver(measure);
     ro.observe(stage);
@@ -484,6 +504,13 @@ export default function LightHero() {
       const vh = window.innerHeight;
       const v = clamp01((scrollY - p.start) / (p.end - p.start));
       let L = lengthAtTime(p.lut, p.scrollMap, v);
+      // Tras un cambio de altura la cabeza se quedó quieta: la diferencia con lo que
+      // pide el scroll se disuelve en algo más de media pantalla de desplazamiento
+      if (p.hold) {
+        const fade = 1 - smoothstep(clamp01(Math.abs(scrollY - p.hold.scrollY) / (vh * 0.6)));
+        if (fade > 0) L += (p.hold.length - lengthAtTime(p.lut, p.scrollMap, clamp01((p.hold.scrollY - p.start) / (p.end - p.start)))) * fade;
+        else p.hold = null; // ya se ha reincorporado: volver a ese scroll no debe devolverla al punto antiguo
+      }
       const y = pointAt(p.lut, L).y - scrollY;
       if (y > vh * CONFIG.viewBottom) L = Math.min(L, lengthAtDepth(p.lut, p.depth, scrollY + vh * CONFIG.viewBottom));
       else if (y < vh * CONFIG.viewTop) L = Math.max(L, lengthAtDepth(p.lut, p.depth, scrollY + vh * CONFIG.viewTop));

@@ -128,8 +128,9 @@ export function resample(pts, step) {
   return out;
 }
 
-// Desplaza cada punto en perpendicular: ondulación amplia + leve temblor de pulso
-export function displace(pts, fs, noise) {
+// Desplaza cada punto en perpendicular: ondulación amplia + leve temblor de pulso.
+// Con `pinStart` la ondulación nace de cero para que el primer punto no se mueva.
+export function displace(pts, fs, noise, pinStart = false) {
   let s = 0;
   return pts.map((p, i) => {
     const a = pts[Math.max(0, i - 1)];
@@ -138,7 +139,8 @@ export function displace(pts, fs, noise) {
     const nx = -(b.y - a.y) / len;
     const ny = (b.x - a.x) / len;
     if (i > 0) s += dist(pts[i - 1], p);
-    const off = noise(s / (fs * 2.4)) * fs * 0.16 + noise(s / (fs * 0.45) + 97) * fs * 0.025;
+    const taper = pinStart ? smoothstep(clamp(s / (fs * 3), 0, 1)) : 1;
+    const off = (noise(s / (fs * 2.4)) * fs * 0.16 + noise(s / (fs * 0.45) + 97) * fs * 0.025) * taper;
     return { x: p.x + nx * off, y: p.y + ny * off };
   });
 }
@@ -207,11 +209,13 @@ export function pointAt(lut, length) {
   };
 }
 
-/** Longitud del recorrido en el punto más cercano a (x, y). */
-export function nearestLength(lut, x, y) {
+/** Longitud del recorrido en el punto más cercano a (x, y), buscando entre las longitudes `from` y `to`. */
+export function nearestLength(lut, x, y, from = 0, to = lut.total) {
   let best = 0;
   let bestDist = Infinity;
-  for (let i = 0; i <= lut.n; i++) {
+  const i0 = Math.max(0, Math.floor(from / lut.step));
+  const i1 = Math.min(lut.n, Math.ceil(to / lut.step));
+  for (let i = i0; i <= i1; i++) {
     const d = (lut.xs[i] - x) ** 2 + (lut.ys[i] - y) ** 2;
     if (d < bestDist) {
       bestDist = d;
@@ -274,7 +278,7 @@ export function lengthAtTime(lut, T, u) {
  * `stops`: paradas ordenadas de arriba abajo, cada una con su caja en el
  * documento (`left`, `right`, `cy`) y el tamaño de su letra (`fs`).
  */
-export function generatePagePath(stops, { width, start, wobble }, seed) {
+export function generatePagePath(stops, { width, start, wobble, heading }, seed) {
   const rand = mulberry32(seed);
   const noise = createNoise(rand);
   const r = (a, b) => lerp(a, b, rand());
@@ -282,7 +286,9 @@ export function generatePagePath(stops, { width, start, wobble }, seed) {
   const margin = Math.max(36, width * 0.05) + wobble * 0.2;
   const cx = (x) => clamp(x, margin, width - margin);
   const pts = [{ ...start }];
-  let prev = start;
+  // Continuación de un recorrido: arranca en la dirección que ya llevaba, sin quiebro
+  if (heading) pts.push({ x: start.x + heading.x * wobble, y: start.y + heading.y * wobble });
+  let prev = pts.at(-1);
 
   for (const s of stops) {
     const pad = s.fs * r(0.5, 1.1);
@@ -300,8 +306,8 @@ export function generatePagePath(stops, { width, start, wobble }, seed) {
 
   // Los giros de la curva se abren más allá de los puntos clave: tope final con los bordes
   const edge = Math.max(24, width * 0.04);
-  const curve = displace(resample(sampleCurve(pts), STEP), wobble, noise)
-    .map((p) => ({ x: clamp(p.x, edge, width - edge), y: p.y }));
+  const curve = displace(resample(sampleCurve(pts), STEP), wobble, noise, Boolean(heading))
+    .map((p, i) => (i === 0 && heading ? p : { x: clamp(p.x, edge, width - edge), y: p.y }));
   return toLUT(resample(curve, STEP));
 }
 
@@ -343,4 +349,20 @@ export function lengthAtDepth(lut, D, y) {
     else hi = mid;
   }
   return Math.min(lo * lut.step, lut.total);
+}
+
+/**
+ * Recorrido que conserva el de `lut` hasta la longitud `length` y sigue con
+ * `next`, que debe empezar en el punto de corte. Mismo paso entre puntos.
+ */
+export function spliceLUT(lut, length, next) {
+  const cut = Math.min(Math.floor(length / lut.step), lut.n);
+  const n = cut + next.n;
+  const xs = new Float32Array(n + 1);
+  const ys = new Float32Array(n + 1);
+  xs.set(lut.xs.subarray(0, cut + 1));
+  ys.set(lut.ys.subarray(0, cut + 1));
+  xs.set(next.xs.subarray(1), cut + 1);
+  ys.set(next.ys.subarray(1), cut + 1);
+  return { total: cut * lut.step + next.total, step: lut.step, n, xs, ys };
 }
