@@ -522,7 +522,7 @@ export default function LightHero() {
           </h1>
 
           <p
-            className={`mx-auto mt-8 max-w-md text-balance text-base font-normal leading-relaxed text-[#b7ada0] transition-opacity duration-1000 md:text-lg ${
+            className={`mx-auto mt-8 max-w-md text-balance text-base font-light leading-relaxed tracking-wide text-[#c2a37b] transition-opacity duration-1000 md:text-lg ${
               introDone || reduced ? 'opacity-100' : 'opacity-0'
             }`}
           >
