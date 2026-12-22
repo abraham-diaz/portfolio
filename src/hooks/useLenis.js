@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import Lenis from 'lenis';
 
 /**
@@ -8,13 +8,15 @@ import Lenis from 'lenis';
 export function useLenis() {
   const lenisRef = useRef(null);
 
-  useEffect(() => {
-    // Inicializar Lenis con configuración premium
+  // useLayoutEffect: su bucle se registra antes que el del haz (useEffect), así en
+  // cada frame Lenis mueve primero el scroll y el haz lo lee ya actualizado; si
+  // no, el haz va un frame por detrás del contenido y da tirones al hacer scroll
+  useLayoutEffect(() => {
     const lenis = new Lenis({
-      duration: 1.5,    // Duración más lenta para efecto dramático
-      easing: (t) => Math.min(1, 1.001 - Math.pow(2, -10 * t)), // Custom easing
-      smooth: true,
-      smoothTouch: false,  // Scroll nativo en móvil para mejor UX
+      // Interpolación continua: cada golpe de rueda se suma al movimiento que ya
+      // había en vez de arrancar una animación nueva con su acelerón inicial
+      lerp: 0.075,
+      syncTouch: false,    // scroll nativo en móvil
       touchMultiplier: 2,
       wheelMultiplier: 1,
       infinite: false,

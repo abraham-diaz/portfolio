@@ -1,5 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef } from 'react';
-import { loadTune } from '../lib/tune';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { useReducedMotion } from 'framer-motion';
 import {
   generateThread,
@@ -41,7 +40,7 @@ const INTERACTIVE = 'a[href], button, [role="button"], input, select, textarea, 
 const clamp01 = (v) => Math.min(Math.max(v, 0), 1);
 const smoothstep = (f) => f * f * (3 - 2 * f);
 
-// Parámetros para ajustar la sensación del prototipo
+// Parámetros que definen la sensación del haz
 const CONFIG = {
   introDelay: 1000,     // ms de oscuridad antes de que aparezca el hilo
   introDuration: 4500,  // ms que tarda el hilo en llegar a su punto de reposo
@@ -75,6 +74,8 @@ const CONFIG = {
   pageInner: 30,        // px: dentro de este radio un bloque recibe luz plena
   pageReach: 150,       // px: a partir de aquí no le llega luz
   cursorFollow: 0.6,    // rapidez con que va a buscar el cursor hasta alcanzarlo (Hz; más bajo = más lento)
+  aimCutoff: 1.5,       // filtro del temblor del ratón: más bajo = más suave en movimientos lentos
+  aimBeta: 0.02,        // cuánto se reduce el filtro con la velocidad: más alto = menos retraso al ir rápido
   catchTime: 0.35,      // segundos en que se engancha al cursor al alcanzarlo; desde ahí van juntos
   freeFollow: 1.1,      // rapidez con que va hacia el dedo (Hz)
   driftFollow: 0.45,    // rapidez de la deriva sin cursor (Hz)
@@ -118,26 +119,19 @@ function lightColor(e) {
   return `oklch(${l.toFixed(3)} ${c.toFixed(3)} ${LIGHT.hue} / ${alpha.toFixed(3)})`;
 }
 
-// Panel de afinado: siempre visible en desarrollo, nunca en producción. Los valores
-// guardados se aplican antes del primer render para que la intro ya los use.
-const TUNE = import.meta.env.DEV;
-const TUNE_DEFAULTS = TUNE ? loadTune({ CONFIG, LIGHT }) : null;
-const TunePanel = TUNE ? lazy(() => import('./TunePanel.jsx')) : null;
-
-function setSeedParam(seed) {
-  const url = new URL(window.location.href);
-  url.searchParams.set('seed', seed);
-  window.history.replaceState(null, '', url);
-}
-
 const LIT_COLOR = lightColor(1);
 
-// Estela y halo del haz: tramos cortos que pierden opacidad y grosor según una
-// curva continua, para que se perciba como un degradado afilado sin escalones.
+// Estela y halo del haz: capas anidadas que salen todas de la cabeza, cada una
+// más larga, más fina y más tenue que la anterior. Al no haber uniones entre
+// tramos no aparecen dientes ni costuras; la suma de capas da un degradado
+// continuo a lo largo y un borde suave a lo ancho.
 const TAIL = { segments: 40, length: 1, opacity: 0.95, power: 1.6, width: [2.6, 0.4] };
 const GLOW = { segments: 14, length: 0.6, opacity: 0.5, power: 2, width: [11, 3] };
 
-const segmentOpacity = (cfg, i) => cfg.opacity * (1 - (i + 0.5) / cfg.segments) ** cfg.power;
+// Opacidad deseada en el tramo i (0 = junto a la cabeza)
+const profileOpacity = (cfg, i) => (i >= cfg.segments ? 0 : cfg.opacity * (1 - (i + 0.5) / cfg.segments) ** cfg.power);
+// Opacidad de la capa i para que, sumadas las capas que lo cubren, el tramo i tenga la deseada
+const layerOpacity = (cfg, i) => 1 - (1 - profileOpacity(cfg, i)) / (1 - profileOpacity(cfg, i + 1));
 const segmentWidth = (cfg, i) => cfg.width[0] + (cfg.width[1] - cfg.width[0]) * ((i + 0.5) / cfg.segments);
 
 const GRAIN = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")`;
@@ -168,24 +162,81 @@ function subpath(lut, a, b, dy) {
   return `${d}L${p1.x.toFixed(1)} ${(p1.y + dy).toFixed(1)}`;
 }
 
-// Estela del haz libre: el rastro real de la cabeza, en coordenadas de documento
-// (del punto más antiguo al más reciente). Devuelve el tramo entre las distancias
-// a y b medidas hacia atrás desde la cabeza, ya en coordenadas de pantalla.
-function trailPath(trail, a, b, scrollY) {
-  let d = '';
+// Estela del haz libre: el rastro real de la cabeza (en coordenadas de documento,
+// del punto más antiguo al más reciente) convertido en una curva suave en
+// pantalla que empieza en la cabeza (`head`, en pantalla) y llega hasta `maxLen` px hacia atrás.
+function trailCurve(trail, head, maxLen, scrollY) {
+  let pts = [{ x: head.x, y: head.y }];
   let acc = 0;
-  for (let i = trail.length - 1; i > 0; i--) {
-    const p = trail[i];
-    const q = trail[i - 1];
-    const seg = Math.hypot(p.x - q.x, p.y - q.y);
-    const s0 = acc;
-    acc += seg;
-    if (acc < a) continue;
-    if (s0 > b) break;
-    const t0 = seg > 0 ? Math.max(0, (a - s0) / seg) : 0;
-    const t1 = seg > 0 ? Math.min(1, (b - s0) / seg) : 1;
-    if (!d) d = `M${(p.x + (q.x - p.x) * t0).toFixed(1)} ${(p.y + (q.y - p.y) * t0 - scrollY).toFixed(1)}`;
-    d += `L${(p.x + (q.x - p.x) * t1).toFixed(1)} ${(p.y + (q.y - p.y) * t1 - scrollY).toFixed(1)}`;
+  for (let i = trail.length - 1; i >= 0; i--) {
+    const p = { x: trail[i].x, y: trail[i].y - scrollY };
+    const step = Math.hypot(p.x - pts.at(-1).x, p.y - pts.at(-1).y);
+    if (step < 0.5) continue;
+    acc += step;
+    pts.push(p);
+    if (acc > maxLen * 1.1) break;
+  }
+  // Alisado: el pulso del ratón deja temblores de un píxel que la curva
+  // dibujaría como ondas; promediar con los vecinos los borra sin mover la cabeza
+  for (let pass = 0; pass < 3; pass++) {
+    pts = pts.map((p, i) => {
+      if (i === 0 || i === pts.length - 1) return p;
+      const a = pts[i - 1];
+      const b = pts[i + 1];
+      return { x: (a.x + 2 * p.x + b.x) / 4, y: (a.y + 2 * p.y + b.y) / 4 };
+    });
+  }
+  acc = 0;
+  pts.forEach((p, i) => {
+    if (i > 0) acc += Math.hypot(p.x - pts[i - 1].x, p.y - pts[i - 1].y);
+    p.len = acc;
+  });
+  // Catmull-Rom centrípeta → Bézier cúbicas: pasa por todos los puntos sin
+  // esquinas y sin bucles aunque estén repartidos de forma irregular
+  const segs = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const d1 = Math.sqrt(Math.hypot(p1.x - p0.x, p1.y - p0.y));
+    const d2 = Math.sqrt(Math.hypot(p2.x - p1.x, p2.y - p1.y));
+    const d3 = Math.sqrt(Math.hypot(p3.x - p2.x, p3.y - p2.y));
+    const ctrl = (a, b, c, da, db) => {
+      if (da < 1e-6 || db < 1e-6) return { x: b.x, y: b.y };
+      const k = 3 * da * (da + db);
+      const m = 2 * da * da + 3 * da * db + db * db;
+      return { x: (da * da * c.x - db * db * a.x + m * b.x) / k, y: (da * da * c.y - db * db * a.y + m * b.y) / k };
+    };
+    const c1 = ctrl(p0, p1, p2, d1, d2);
+    const c2 = ctrl(p3, p2, p1, d3, d2);
+    segs.push({ p1, c1, c2, p2, str: `C${c1.x.toFixed(2)} ${c1.y.toFixed(2)} ${c2.x.toFixed(2)} ${c2.y.toFixed(2)} ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}` });
+  }
+  return { pts, segs };
+}
+
+// Trazado de la curva desde la cabeza hasta la distancia b, cortando el último
+// tramo con De Casteljau para que el final siga sobre la curva
+function curvePath({ pts, segs }, b) {
+  if (!segs.length) return '';
+  let d = `M${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
+  for (const seg of segs) {
+    if (seg.p2.len <= b) {
+      d += seg.str;
+      continue;
+    }
+    const span = seg.p2.len - seg.p1.len;
+    const t = span > 0 ? clamp01((b - seg.p1.len) / span) : 0;
+    if (t > 0) {
+      const lerp = (a, c) => ({ x: a.x + (c.x - a.x) * t, y: a.y + (c.y - a.y) * t });
+      const q1 = lerp(seg.p1, seg.c1);
+      const m = lerp(seg.c1, seg.c2);
+      const r = lerp(seg.c2, seg.p2);
+      const q2 = lerp(q1, m);
+      const end = lerp(q2, lerp(m, r));
+      d += `C${q1.x.toFixed(2)} ${q1.y.toFixed(2)} ${q2.x.toFixed(2)} ${q2.y.toFixed(2)} ${end.x.toFixed(2)} ${end.y.toFixed(2)}`;
+    }
+    break;
   }
   return d;
 }
@@ -217,16 +268,15 @@ function updateEnergy(item, k, dt, flickerGain, residual = CONFIG.residual) {
   return floor + (item.e - floor) * flickerGain;
 }
 
-// Reparte la estela entre los segmentos; el 0 es el más cercano a la cabeza.
-// `offset` lleva signo: positivo si el haz avanza (estela por detrás en el recorrido),
-// negativo si retrocede (la estela queda por delante en el recorrido, detrás en el movimiento).
+// Reparte la estela entre las capas: la i va de la cabeza hasta (i + 1)/n del largo.
+// `offset` lleva signo: positivo si la estela queda hacia atrás en el recorrido,
+// negativo si queda hacia delante (el haz libre mide su rastro hacia atrás desde 0).
 // `pathFor(a, b)` devuelve el trazado entre dos longitudes.
 function drawSegments(segs, pathFor, head, offset) {
   const n = segs.length;
   segs.forEach((el, i) => {
-    const near = head - (i / n) * offset;
     const far = head - ((i + 1) / n) * offset;
-    el.setAttribute('d', pathFor(Math.min(near, far), Math.max(near, far)));
+    el.setAttribute('d', pathFor(Math.min(head, far), Math.max(head, far)));
   });
 }
 
@@ -262,7 +312,6 @@ export default function LightHero() {
   const headRef = useRef(0);      // longitud de la cabeza sobre el recorrido de la portada
   const tailRef = useRef(0);      // longitud con signo de la estela
   const seedRef = useRef(null);
-  const measureRef = useRef(null);
   const subtitleRef = useRef(null);
   const socialRef = useRef(null);
   const subLettersRef = useRef([]);
@@ -431,7 +480,6 @@ export default function LightHero() {
       }
     };
 
-    measureRef.current = measure;
     measure();
     if (!reduced) [...lettersRef.current, ...subLettersRef.current].forEach((l) => applyLight(l.el, l.e));
 
@@ -507,6 +555,26 @@ export default function LightHero() {
     const root = document.documentElement;
     const dot = dotRef.current;
     const pointer = { x: 0, y: 0, mouse: false, inside: false };
+    // Posición del ratón filtrada (filtro One Euro): quita el temblor del pulso
+    // cuando se mueve despacio y apenas añade retraso cuando se mueve rápido
+    const aim = { x: 0, y: 0, dx: 0, dy: 0, fresh: true };
+    const smoothAim = (dt) => {
+      if (aim.fresh || dt <= 0) {
+        aim.x = pointer.x;
+        aim.y = pointer.y;
+        aim.dx = 0;
+        aim.dy = 0;
+        aim.fresh = false;
+        return;
+      }
+      const alphaFor = (cutoff) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
+      const ad = alphaFor(1);
+      aim.dx += ((pointer.x - aim.x) / dt - aim.dx) * ad;
+      aim.dy += ((pointer.y - aim.y) / dt - aim.dy) * ad;
+      const a = alphaFor(CONFIG.aimCutoff + CONFIG.aimBeta * Math.hypot(aim.dx, aim.dy));
+      aim.x += (pointer.x - aim.x) * a;
+      aim.y += (pointer.y - aim.y) * a;
+    };
     let overLink = false;
     let tap = null;
     let pressed = null;
@@ -520,7 +588,10 @@ export default function LightHero() {
       pointer.x = e.clientX;
       pointer.y = e.clientY;
       // Si el ratón vuelve a la ventana por otro sitio, la luz va a buscarlo de nuevo
-      if (!pointer.inside && free) free.caught = null;
+      if (!pointer.inside) {
+        aim.fresh = true;
+        if (free) free.caught = null;
+      }
       pointer.inside = true;
       setMouse(true);
     };
@@ -560,7 +631,7 @@ export default function LightHero() {
         dotLink = overLink;
         dot.classList.toggle('is-link', overLink);
       }
-      if (show) dot.style.transform = `translate3d(${pointer.x}px, ${pointer.y}px, 0)`;
+      if (show) dot.style.transform = `translate3d(${aim.x.toFixed(2)}px, ${aim.y.toFixed(2)}px, 0)`;
     };
 
     const beginFree = (state) => {
@@ -641,7 +712,7 @@ export default function LightHero() {
       let target;
       let follow;
       if (pointer.mouse) {
-        target = pointer;
+        target = aim;
         follow = CONFIG.cursorFollow;
       } else {
         free.caught = null;
@@ -667,12 +738,12 @@ export default function LightHero() {
       // Al alcanzar el cursor se engancha a él en `catchTime` segundos y desde
       // entonces la cabeza va pegada: cursor y haz se mueven a la vez
       if (pointer.mouse) {
-        if (!free.caught && Math.hypot(pointer.x - free.x, pointer.y - free.y) < 24) free.caught = now;
+        if (!free.caught && Math.hypot(aim.x - free.x, aim.y - free.y) < 24) free.caught = now;
         if (free.caught) {
           const grip = smoothstep(clamp01((now - free.caught) / (CONFIG.catchTime * 1000)));
           const pull = grip >= 1 ? 1 : 1 - Math.exp(-grip * 30 * dt);
-          free.x += (pointer.x - free.x) * pull;
-          free.y += (pointer.y - free.y) * pull;
+          free.x += (aim.x - free.x) * pull;
+          free.y += (aim.y - free.y) * pull;
           if (grip >= 1) {
             free.vx = 0;
             free.vy = 0;
@@ -685,7 +756,7 @@ export default function LightHero() {
       const point = { x: free.x, y: free.y + scrollY };
       const prev = free.trail.at(-1);
       const moved = Math.hypot(point.x - prev.x, point.y - prev.y);
-      if (moved > 1.5) free.trail.push(point);
+      if (moved > 4) free.trail.push(point);
 
       const minTail = g.fontSize * CONFIG.tailMin;
       const maxTail = g.fontSize * CONFIG.tailMax;
@@ -786,9 +857,10 @@ export default function LightHero() {
 
     const tick = (now) => {
       raf = requestAnimationFrame(tick);
-      paintDot();
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
+      if (pointer.mouse) smoothAim(dt);
+      paintDot();
       const g = geomRef.current;
       if (!g) return;
       const p = pageRef.current;
@@ -840,7 +912,8 @@ export default function LightHero() {
         if (introT >= 1 || Math.abs(scrollY - introScroll) > 2) beginFree(freeFromPath(g, view, scrollY));
       } else {
         updateFree(g, p, scrollY, dt, now);
-        drawBeam(els.current, (a, b) => trailPath(free.trail, a, b, scrollY), 0, -free.tail);
+        const curve = trailCurve(free.trail, free, free.tail * Math.max(TAIL.length, GLOW.length), scrollY);
+        drawBeam(els.current, (a, b) => curvePath(curve, b), 0, -free.tail);
         hp = { x: free.x, y: free.y };
       }
 
@@ -869,29 +942,6 @@ export default function LightHero() {
       window.removeEventListener('pointercancel', onCancel);
     };
   }, [reduced]);
-
-  const tuneApi = TUNE && {
-    targets: { CONFIG, LIGHT },
-    defaults: TUNE_DEFAULTS,
-    repaint: () => {
-      lettersRef.current.forEach((l) => { l.painted = -1; });
-      subLettersRef.current.forEach((l) => { l.painted = -1; });
-      pageRef.current?.lights.forEach((l) => { l.painted = -1; });
-      pageRef.current?.letters.forEach((l) => { l.painted = -1; });
-    },
-    regenerate: () => measureRef.current?.(),
-    getSeed: () => seedRef.current,
-    newSeed: () => {
-      seedRef.current = Math.floor(Math.random() * 1e9) + 1;
-      setSeedParam(seedRef.current);
-      measureRef.current?.();
-      return seedRef.current;
-    },
-    replayIntro: () => {
-      setSeedParam(seedRef.current);
-      window.location.reload();
-    },
-  };
 
   return (
     <>
@@ -935,7 +985,7 @@ export default function LightHero() {
                 <path
                   key={i}
                   ref={(el) => { els.current.glow[i] = el; }}
-                  opacity={segmentOpacity(GLOW, i)}
+                  opacity={layerOpacity(GLOW, i)}
                   strokeWidth={segmentWidth(GLOW, i)}
                 />
               ))}
@@ -946,7 +996,7 @@ export default function LightHero() {
                 <path
                   key={i}
                   ref={(el) => { els.current.tail[i] = el; }}
-                  opacity={segmentOpacity(TAIL, i)}
+                  opacity={layerOpacity(TAIL, i)}
                   strokeWidth={segmentWidth(TAIL, i)}
                 />
               ))}
@@ -970,12 +1020,6 @@ export default function LightHero() {
         >
           Saltar a proyectos
         </a>
-
-        {TunePanel && (
-          <Suspense fallback={null}>
-            <TunePanel api={tuneApi} />
-          </Suspense>
-        )}
 
         <div
           ref={stageRef}
