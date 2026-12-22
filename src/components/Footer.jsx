@@ -9,7 +9,7 @@ export default function Footer() {
           Abraham Díaz Ahijón
         </LitHeading>
         <p data-light className="lit font-light">
-          Full Stack Developer Jr. · JavaScript · TypeScript · Python · Node.js
+          Full Stack Developer · JavaScript · TypeScript · Python · Node.js
         </p>
         <p data-light className="lit-muted mt-2 font-light">
           © {new Date().getFullYear()} · Todos los derechos reservados.
