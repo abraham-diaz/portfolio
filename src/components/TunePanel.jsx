@@ -17,7 +17,6 @@ export default function TunePanel({ api }) {
     saveTune(api.targets);
     setExported(null);
     if (param.effect === 'geometry') api.regenerate();
-    if (param.effect === 'height') api.setHeight();
     api.repaint();
   };
 

@@ -35,12 +35,14 @@ const SOCIAL = [
   },
 ];
 
+// Lo que se puede pulsar: el cursor de luz crece encima
+const INTERACTIVE = 'a[href], button, [role="button"], input, select, textarea, label, summary';
+
 const clamp01 = (v) => Math.min(Math.max(v, 0), 1);
 const smoothstep = (f) => f * f * (3 - 2 * f);
 
 // Parámetros para ajustar la sensación del prototipo
 const CONFIG = {
-  scrollScreens: 2.5,   // altura de la sección en pantallas: cuánto scroll cuesta recorrer el hilo
   introDelay: 1000,     // ms de oscuridad antes de que aparezca el hilo
   introDuration: 4500,  // ms que tarda el hilo en llegar a su punto de reposo
   restLetter: 4,        // índice de la letra donde descansa la cabeza tras la intro (4 = segunda "a")
@@ -61,21 +63,23 @@ const CONFIG = {
   fadeOut: 2.35,        // segundos que dura el apagado completo tras la retención (curva suave)
   residual: 0.2,        // brasa permanente (0–1) en letras ya descubiertas; 0 = vuelven a la oscuridad
   pageResidual: 0.5,    // brasa de todo lo que hay bajo la portada: más alta que la del nombre para que se siga leyendo
-  follow: 4.7,          // suavizado de la cabeza respecto al scroll (más alto = más inmediato)
+  pageBase: 0.18,       // opacidad mínima del contenido aunque la luz no haya pasado: se intuye y se puede buscar
+  follow: 4.7,          // suavizado de la cabeza en la intro (más alto = más inmediato)
   linger: 2.5,          // cuánto se demora la luz al pasar por el nombre (0 = velocidad uniforme)
   flicker: 0.45,        // profundidad del parpadeo de la luz (0 = luz estable)
   subtitleReach: 6,     // alcance de la luz en el subtítulo, en múltiplos de su letra: se enciende cuando el haz pasa por el nombre
-  // Resto de la página: el haz queda libre. Va hacia el cursor (o el dedo) con
-  // inercia; sin cursor deriva solo por el contenido. El scroll pasa el contenido
-  // por debajo de la luz, que se queda en su sitio de la pantalla
+  // Tras la intro el haz queda libre en toda la página. Con ratón va a buscar el
+  // cursor despacio y, al alcanzarlo, se engancha y ya van juntos. Con el dedo, un toque lo
+  // guía y si no deriva solo por el contenido. El scroll pasa el contenido por
+  // debajo de la luz, que se queda en su sitio de la pantalla
   pageInner: 30,        // px: dentro de este radio un bloque recibe luz plena
   pageReach: 150,       // px: a partir de aquí no le llega luz
-  freeFollow: 1.1,      // rapidez con que sigue al cursor o al dedo (Hz; más alto = más ágil)
+  cursorFollow: 0.6,    // rapidez con que va a buscar el cursor hasta alcanzarlo (Hz; más bajo = más lento)
+  catchTime: 0.35,      // segundos en que se engancha al cursor al alcanzarlo; desde ahí van juntos
+  freeFollow: 1.1,      // rapidez con que va hacia el dedo (Hz)
   driftFollow: 0.45,    // rapidez de la deriva sin cursor (Hz)
   freeDamping: 0.8,     // amortiguación del movimiento (1 = sin rebote, menos = más balanceo)
-  sway: 7,              // px de vaivén orgánico alrededor del cursor
   tapHold: 2.5,         // segundos que la luz se queda donde tocaste antes de volver a derivar
-  release: 1.2,         // segundos que tarda en soltarse hacia el cursor al salir de la portada
 };
 
 // Semilla del recorrido: aleatoria en cada visita, o fija con ?seed=123 en la URL
@@ -140,6 +144,9 @@ const GRAIN = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'
 
 // Curva suave: velocidad pico ~1,6× la media (la cúbica llegaba a 3× y daba sensación de latigazo)
 const easeInOutSine = (t) => -(Math.cos(Math.PI * t) - 1) / 2;
+// Brillo con el que una letra (opacidad = smoothstep del brillo) alcanza la opacidad `a`
+const letterLightFor = (a) => 0.5 - Math.sin(Math.asin(1 - 2 * clamp01(a)) / 3);
+
 function applyLight(el, e) {
   el.style.color = lightColor(e);
   el.style.textShadow = e > 0.01
@@ -234,8 +241,6 @@ function currentView(stage) {
   return { stageTop: stage.getBoundingClientRect().top, scrollY: window.scrollY };
 }
 
-const lerpPoint = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
-
 function limitSpeed(vx, vy, max) {
   const speed = Math.hypot(vx, vy);
   const f = speed > max ? max / speed : 1;
@@ -244,7 +249,6 @@ function limitSpeed(vx, vy, max) {
 
 export default function LightHero() {
   const reduced = useReducedMotion();
-  const sectionRef = useRef(null);
   const stageRef = useRef(null);
   const svgRef = useRef(null);
   const titleRef = useRef(null);
@@ -262,6 +266,8 @@ export default function LightHero() {
   const subtitleRef = useRef(null);
   const socialRef = useRef(null);
   const subLettersRef = useRef([]);
+  const dotRef = useRef(null);
+  const freeRef = useRef(false); // el haz ya no sigue el camino de la intro
 
   // Medición: posiciones de las letras → trazado del hilo → tabla de puntos
   useLayoutEffect(() => {
@@ -272,10 +278,7 @@ export default function LightHero() {
     const measurePage = () => {
       const g = geomRef.current;
       if (!g) return;
-      const section = sectionRef.current;
-      const vh = window.innerHeight;
       const scrollY = window.scrollY;
-      const start = section.offsetTop + section.offsetHeight - vh;
       const box = (el) => {
         const r = el.getBoundingClientRect();
         return { left: r.left, right: r.right, top: r.top + scrollY, bottom: r.bottom + scrollY };
@@ -330,7 +333,7 @@ export default function LightHero() {
         done: prevTargets.get(el)?.done ?? false,
       }));
 
-      pageRef.current = { start, lights, letters, targets };
+      pageRef.current = { lights, letters, targets };
     };
 
     const measure = () => {
@@ -421,8 +424,8 @@ export default function LightHero() {
 
       // Aplicar el recorte en el mismo frame en que cambia el trazado; si no,
       // el navegador llega a pintar el hilo completo antes de que arranque el bucle.
-      // Bajo la portada el haz es libre y ya lo dibuja el bucle.
-      if (!reduced && window.scrollY <= pageRef.current.start) {
+      // Cuando el haz ya es libre lo dibuja el bucle.
+      if (!reduced && !freeRef.current) {
         const { stageTop } = currentView(stage);
         drawBeam(els.current, (a, b) => subpath(lut, a, b, stageTop), headRef.current, tailRef.current);
       }
@@ -487,29 +490,50 @@ export default function LightHero() {
     let last = performance.now();
     let raf;
     let hintShown = false;
-    // 'intro': la luz cae sola hasta el reposo · 'scroll': el scroll mueve la luz por la portada
+    // 'intro': la luz cae sola por su camino hasta el reposo · 'free': la luz es el cursor
     let mode = null;
     let introStart = 0;
-    let restS = 0;       // progreso de scroll que equivale al punto de reposo
-    let synced = false;  // el scroll inicial ya se ha aplicado y leído
-    // Haz libre bajo la portada: posición en pantalla, velocidad, rastro y largo de estela
+    let introScroll = 0;
+    // Haz libre: posición en pantalla, velocidad, rastro y largo de estela
     let free = null;
-    // Última posición de la cabeza en la portada: al soltarse conserva la velocidad que llevaba
+    // Última posición de la cabeza en la intro: al soltarse conserva la velocidad que llevaba
     let lastHero = null;
+    let base = 0; // 0–1: cuánto del suelo de visibilidad del contenido se muestra
 
-    // Cursor del ratón y toques: el ratón guía siempre que exista; un toque (no un
-    // arrastre de scroll, que el navegador cancela) guía durante `tapHold` segundos
-    const pointer = { x: 0, y: 0, mouse: false };
+    // Ratón y toques. Con ratón, la luz es el cursor: el del sistema se oculta y un
+    // punto de luz por encima de todo marca dónde apuntas. Con el dedo no hay
+    // cursor: un toque (no un arrastre de scroll, que el navegador cancela) guía
+    // durante `tapHold` segundos y después la luz deriva sola por el contenido
+    const root = document.documentElement;
+    const dot = dotRef.current;
+    const pointer = { x: 0, y: 0, mouse: false, inside: false };
+    let overLink = false;
     let tap = null;
     let pressed = null;
+    const setMouse = (on) => {
+      if (pointer.mouse === on) return;
+      pointer.mouse = on;
+      root.classList.toggle('beam-cursor', on);
+    };
     const onMove = (e) => {
       if (e.pointerType !== 'mouse') return;
       pointer.x = e.clientX;
       pointer.y = e.clientY;
-      pointer.mouse = true;
+      // Si el ratón vuelve a la ventana por otro sitio, la luz va a buscarlo de nuevo
+      if (!pointer.inside && free) free.caught = null;
+      pointer.inside = true;
+      setMouse(true);
+    };
+    const onOver = (e) => {
+      if (e.pointerType === 'mouse') overLink = Boolean(e.target.closest?.(INTERACTIVE));
+    };
+    const onOut = (e) => {
+      if (e.pointerType === 'mouse' && !e.relatedTarget) pointer.inside = false;
     };
     const onDown = (e) => {
-      if (e.pointerType !== 'mouse') pressed = { x: e.clientX, y: e.clientY };
+      if (e.pointerType === 'mouse') return;
+      setMouse(false);
+      pressed = { x: e.clientX, y: e.clientY };
     };
     const onUp = (e) => {
       if (e.pointerType !== 'mouse' && pressed) tap = { ...pressed, time: performance.now() };
@@ -517,26 +541,37 @@ export default function LightHero() {
     };
     const onCancel = () => { pressed = null; };
     window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerover', onOver, { passive: true });
+    window.addEventListener('pointerout', onOut, { passive: true });
     window.addEventListener('pointerdown', onDown, { passive: true });
     window.addEventListener('pointerup', onUp, { passive: true });
     window.addEventListener('pointercancel', onCancel, { passive: true });
 
-    const finishIntro = () => {
-      mode = 'scroll';
+    // Punto del cursor: sigue al ratón sin retraso y crece en lo que se puede pulsar
+    let dotShown = false;
+    let dotLink = false;
+    const paintDot = () => {
+      const show = pointer.mouse && pointer.inside;
+      if (show !== dotShown) {
+        dotShown = show;
+        dot.style.opacity = show ? '1' : '0';
+      }
+      if (overLink !== dotLink) {
+        dotLink = overLink;
+        dot.classList.toggle('is-link', overLink);
+      }
+      if (show) dot.style.transform = `translate3d(${pointer.x}px, ${pointer.y}px, 0)`;
     };
 
-    // Progreso dentro de la portada (0–1)
-    const heroProgress = (scrollY) => {
-      const section = sectionRef.current;
-      const range = section.offsetHeight - window.innerHeight;
-      return range > 0 ? clamp01((scrollY - section.offsetTop) / range) : 0;
+    const beginFree = (state) => {
+      free = state;
+      mode = 'free';
+      freeRef.current = true;
     };
 
-    const heroTarget = (g, scrollY) => lengthAtTime(g.lut, g.timeMap, heroProgress(scrollY));
-
-    // El haz se suelta al salir de la portada: arranca donde terminó su camino,
-    // con la estela que ya traía convertida en rastro
-    const startFree = (g, view, scrollY, now) => {
+    // Al terminar la intro el haz se suelta donde estaba, con la estela que ya
+    // traía convertida en rastro, y desde ahí va a buscar el cursor
+    const freeFromPath = (g, view, scrollY) => {
       const head = headRef.current;
       const trail = [];
       for (let L = Math.max(0, head - g.fontSize * CONFIG.tailMax); L < head; L += 6) {
@@ -550,10 +585,16 @@ export default function LightHero() {
         y: q.y + view.stageTop,
         // Velocidad heredada, limitada para que un scroll brusco no la lance lejos
         ...limitSpeed(lastHero?.vx ?? 0, lastHero?.vy ?? 0, 900),
-        since: now,
         trail,
         tail: Math.max(Math.abs(tailRef.current), g.fontSize * CONFIG.tailMin),
       };
+    };
+
+    // Entrada a mitad de página: sin intro, la luz espera en el centro de la pantalla
+    const freeAtCenter = (g, scrollY) => {
+      const x = g.width / 2;
+      const y = window.innerHeight * 0.5;
+      return { x, y, vx: 0, vy: 0, trail: [{ x, y: y + scrollY }], tail: g.fontSize * CONFIG.tailMin };
     };
 
     // Sin cursor: la luz va a buscar, en la zona visible, el título o grupo más
@@ -562,7 +603,7 @@ export default function LightHero() {
     const driftTarget = (g, p, scrollY, vh, t) => {
       let best = null;
       let bestD = Infinity;
-      for (const target of p.targets) {
+      for (const target of p?.targets ?? []) {
         if (target.done) continue;
         const top = target.box.top - scrollY;
         const bottom = target.box.bottom - scrollY;
@@ -594,32 +635,24 @@ export default function LightHero() {
       return { x: g.width * (0.5 + 0.36 * n(t * 0.08 + 200)), y: vh * (0.55 + 0.12 * n(t * 0.07 + 300)) };
     };
 
-    const updateFree = (g, p, view, scrollY, dt, now) => {
+    const updateFree = (g, p, scrollY, dt, now) => {
       const vh = window.innerHeight;
       const t = now / 1000;
-      const n = g.flickerNoise;
       let target;
       let follow;
       if (pointer.mouse) {
-        // Junto al cursor, con un leve vaivén de llama
-        target = { x: pointer.x + n(t * 0.6 + 500) * CONFIG.sway, y: pointer.y + n(t * 0.55 + 600) * CONFIG.sway };
-        follow = CONFIG.freeFollow;
-      } else if (tap && now - tap.time < CONFIG.tapHold * 1000) {
-        target = tap;
-        follow = CONFIG.freeFollow;
+        target = pointer;
+        follow = CONFIG.cursorFollow;
       } else {
-        target = driftTarget(g, p, scrollY, vh, t);
-        follow = CONFIG.driftFollow;
+        free.caught = null;
+        if (tap && now - tap.time < CONFIG.tapHold * 1000) {
+          target = tap;
+          follow = CONFIG.freeFollow;
+        } else {
+          target = driftTarget(g, p, scrollY, vh, t);
+          follow = CONFIG.driftFollow;
+        }
       }
-
-      // La luz se queda junto al final de su camino mientras se suelta (por tiempo,
-      // no por scroll: igual de suave aunque el scroll sea rápido) y vuelve a él al
-      // acercarse de nuevo a la portada, donde se enganchará sola al llegar
-      const exitPoint = pointAt(g.lut, g.lut.total);
-      const exit = { x: exitPoint.x, y: exitPoint.y + view.stageTop };
-      const released = smoothstep(clamp01((now - free.since) / (CONFIG.release * 1000)));
-      const back = 1 - smoothstep(clamp01((scrollY - p.start) / (vh * 0.25)));
-      target = lerpPoint(target, exit, Math.max(back, 1 - released));
 
       // Muelle amortiguado: la luz tiene peso, acelera y frena con suavidad
       const k = (2 * Math.PI * follow) ** 2;
@@ -628,8 +661,24 @@ export default function LightHero() {
       free.vy += (k * (target.y - free.y) - c * free.vy) * dt;
       free.x += free.vx * dt;
       free.y += free.vy * dt;
-      free.x = Math.min(Math.max(free.x, 12), g.width - 12);
-      free.y = Math.min(Math.max(free.y, 12), vh - 12);
+      free.x = Math.min(Math.max(free.x, 0), g.width);
+      free.y = Math.min(Math.max(free.y, 0), vh);
+
+      // Al alcanzar el cursor se engancha a él en `catchTime` segundos y desde
+      // entonces la cabeza va pegada: cursor y haz se mueven a la vez
+      if (pointer.mouse) {
+        if (!free.caught && Math.hypot(pointer.x - free.x, pointer.y - free.y) < 24) free.caught = now;
+        if (free.caught) {
+          const grip = smoothstep(clamp01((now - free.caught) / (CONFIG.catchTime * 1000)));
+          const pull = grip >= 1 ? 1 : 1 - Math.exp(-grip * 30 * dt);
+          free.x += (pointer.x - free.x) * pull;
+          free.y += (pointer.y - free.y) * pull;
+          if (grip >= 1) {
+            free.vx = 0;
+            free.vy = 0;
+          }
+        }
+      }
 
       // Rastro en coordenadas de documento: con el scroll, aunque la luz siga
       // quieta en pantalla, la estela se estira por el contenido que pasa debajo
@@ -655,7 +704,7 @@ export default function LightHero() {
       }
     };
 
-    const paint = (g, p, hp, view, dt, now, alpha, visible, inFree) => {
+    const paint = (g, p, hp, view, dt, now, alpha, visible, base) => {
       const headEl = els.current.head;
       svgRef.current.style.opacity = alpha.toFixed(3);
 
@@ -685,17 +734,20 @@ export default function LightHero() {
         }
       }
 
-      // Subtítulo de la portada: misma luz con su propio alcance y la brasa del contenido.
-      // Si el haz ya ha salido de la portada, lo que no recibió luz queda al menos en brasa
-      const leftHero = inFree && lit;
+      // Suelo de visibilidad del contenido: sin recorrido fijo la luz puede no pasar
+      // nunca por algo, así que todo se intuye tenue y la luz lo lleva a pleno brillo.
+      // Igual opacidad para letras y bloques (los bloques: opacidad = 2 × --light)
+      const letterBase = letterLightFor(CONFIG.pageBase * base);
+      const blockBase = (CONFIG.pageBase * base) / 2;
+
+      // Subtítulo de la portada: misma luz con su propio alcance y la brasa del contenido
       for (const letter of subLettersRef.current) {
         const d = Math.hypot(hp.x - letter.x, hy - letter.y);
         const li = letter.lightSize * CONFIG.lightInner;
         const lr = letter.lightSize * CONFIG.lightReach;
         const f = clamp01((d - li) / (lr - li));
-        let k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
-        if (leftHero) k = Math.max(k, CONFIG.pageResidual);
-        const shown = updateEnergy(letter, k, dt, flickerGain, CONFIG.pageResidual);
+        const k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
+        const shown = Math.max(letterBase, updateEnergy(letter, k, dt, flickerGain, CONFIG.pageResidual));
         if (Math.abs(shown - letter.painted) > 0.004) {
           applyLight(letter.el, shown);
           letter.painted = shown;
@@ -705,19 +757,14 @@ export default function LightHero() {
       if (!p) return;
       const docY = hp.y + view.scrollY;
 
-      // Red de seguridad: lo que la cabeza ya ha dejado atrás al bajar recibe al
-      // menos la luz de la brasa, aunque el haz no haya pasado justo al lado
-      const ember = lit ? CONFIG.pageResidual : 0;
-
       // Títulos de la página: misma luz que el nombre, con radios según su propia letra
       for (const letter of p.letters) {
         const d = Math.hypot(hp.x - letter.x, docY - letter.y);
         const li = letter.lightSize * CONFIG.lightInner;
         const lr = letter.lightSize * CONFIG.lightReach;
         const f = clamp01((d - li) / (lr - li));
-        let k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
-        if (docY > letter.y + letter.fontSize) k = Math.max(k, ember);
-        const shown = updateEnergy(letter, k, dt, flickerGain, CONFIG.pageResidual);
+        const k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
+        const shown = Math.max(letterBase, updateEnergy(letter, k, dt, flickerGain, CONFIG.pageResidual));
         if (Math.abs(shown - letter.painted) > 0.004) {
           applyLight(letter.el, shown);
           letter.painted = shown;
@@ -728,9 +775,8 @@ export default function LightHero() {
       for (const block of p.lights) {
         const d = distToBox(hp.x, docY, block.box);
         const f = clamp01((d - CONFIG.pageInner) / (CONFIG.pageReach - CONFIG.pageInner));
-        let k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
-        if (docY > block.box.bottom) k = Math.max(k, ember);
-        const shown = updateEnergy(block, k, dt, flickerGain, CONFIG.pageResidual);
+        const k = lit ? alpha * (1 - smoothstep(f)) ** CONFIG.lightFalloff : 0;
+        const shown = Math.max(blockBase, updateEnergy(block, k, dt, flickerGain, CONFIG.pageResidual));
         if (Math.abs(shown - block.painted) > 0.004) {
           block.el.style.setProperty('--light', shown.toFixed(3));
           block.painted = shown;
@@ -740,86 +786,47 @@ export default function LightHero() {
 
     const tick = (now) => {
       raf = requestAnimationFrame(tick);
+      paintDot();
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       const g = geomRef.current;
       if (!g) return;
       const p = pageRef.current;
       const scrollY = window.scrollY;
-      const s = heroProgress(scrollY);
       const view = currentView(stageRef.current);
 
       if (mode === null) {
-        const section = sectionRef.current;
-        const range = section.offsetHeight - window.innerHeight;
-        restS = g.restU;
-        if (scrollY < 2 && range > 0) {
-          // Colocar el scroll en el punto de reposo: deja recorrido por encima
-          // para que el usuario pueda subir y devolver la luz a la oscuridad
-          window.scrollTo(0, section.offsetTop + restS * range);
+        if (scrollY < 2) {
           mode = 'intro';
           introStart = now;
+          introScroll = scrollY;
           headRef.current = g.entryLen;
           tailRef.current = 0;
         } else {
-          // Entrada a mitad de página: el haz aparece ya en su sitio, sin recorrer
-          // a toda velocidad el camino desde el principio
-          finishIntro();
-          headRef.current = heroTarget(g, scrollY);
-          tailRef.current = 0;
+          beginFree(freeAtCenter(g, scrollY));
         }
       }
 
-      let inFree = mode === 'scroll' && p && scrollY > p.start;
-      if (!inFree && free) {
-        // De vuelta en la portada: sigue libre hasta llegar por sí misma al final
-        // de su camino, y solo entonces la portada retoma el control
-        const end = pointAt(g.lut, g.lut.total);
-        if (Math.hypot(free.x - end.x, free.y - (end.y + view.stageTop)) > 6) inFree = true;
-      }
       let alpha = 1;
       let hp;
-      let visible;
+      let visible = true;
 
-      if (inFree) {
-        if (!free) free = startFree(g, view, scrollY, now);
-        updateFree(g, p, view, scrollY, dt, now);
-        drawBeam(els.current, (a, b) => trailPath(free.trail, a, b, scrollY), 0, -free.tail);
-        hp = { x: free.x, y: free.y };
-        visible = true;
-      } else {
-        if (free) {
-          // Ya está en el final de su camino: la portada retoma el control desde ahí
-          free = null;
-          headRef.current = g.lut.total;
-          tailRef.current = -g.fontSize * CONFIG.tailMin;
-        }
-        let target;
-        if (mode === 'intro') {
-          if (!synced && Math.abs(s - restS) < 0.005) synced = true;
-          const elapsed = now - introStart - CONFIG.introDelay;
-          const introT = clamp01(elapsed / CONFIG.introDuration);
-          alpha = clamp01(elapsed / 600); // el haz aparece con un fundido, no de golpe
-          const u = g.entryU + easeInOutSine(introT) * (g.restU - g.entryU);
-          target = lengthAtTime(g.lut, g.timeMap, u);
-          // Si el usuario hace scroll durante la intro, toma el control
-          if ((synced && Math.abs(s - restS) > 0.005) || introT >= 1) finishIntro();
-        } else {
-          target = heroTarget(g, scrollY);
-        }
+      if (mode === 'intro') {
+        const elapsed = now - introStart - CONFIG.introDelay;
+        const introT = clamp01(elapsed / CONFIG.introDuration);
+        alpha = clamp01(elapsed / 600); // el haz aparece con un fundido, no de golpe
+        const u = g.entryU + easeInOutSine(introT) * (g.restU - g.entryU);
+        const target = lengthAtTime(g.lut, g.timeMap, u);
 
         const prevHead = headRef.current;
         headRef.current += (target - prevHead) * (1 - Math.exp(-CONFIG.follow * dt));
 
-        // Estela: lo recorrido en los últimos tailTime s, orientada según el sentido del movimiento.
-        // Pasa por cero al cambiar de sentido, así que se recoge y se vuelve a estirar sin saltos.
+        // Estela: lo recorrido en los últimos tailTime s, sin bajar de tailMin
         const velocity = dt > 0 ? (headRef.current - prevHead) / dt : 0;
         const minTail = g.fontSize * CONFIG.tailMin;
         const maxTail = g.fontSize * CONFIG.tailMax;
-        const prevTail = tailRef.current;
-        const dir = Math.abs(velocity) > 2 ? Math.sign(velocity) : Math.sign(prevTail) || 1;
-        const wanted = dir * Math.min(maxTail, Math.max(minTail, Math.abs(velocity) * CONFIG.tailTime));
-        tailRef.current = prevTail + (wanted - prevTail) * (1 - Math.exp(-5 * dt));
+        const wanted = Math.min(maxTail, Math.max(minTail, Math.abs(velocity) * CONFIG.tailTime));
+        tailRef.current += (wanted - tailRef.current) * (1 - Math.exp(-5 * dt));
 
         drawBeam(els.current, (a, b) => subpath(g.lut, a, b, view.stageTop), headRef.current, tailRef.current);
         const q = pointAt(g.lut, headRef.current);
@@ -828,11 +835,21 @@ export default function LightHero() {
         lastHero = lastHero && dt > 0
           ? { x: hp.x, y: hp.y, vx: (hp.x - lastHero.x) / dt, vy: (hp.y - lastHero.y) / dt }
           : { x: hp.x, y: hp.y, vx: 0, vy: 0 };
+
+        // Al llegar al reposo, o si el usuario hace scroll antes, la luz queda libre
+        if (introT >= 1 || Math.abs(scrollY - introScroll) > 2) beginFree(freeFromPath(g, view, scrollY));
+      } else {
+        updateFree(g, p, scrollY, dt, now);
+        drawBeam(els.current, (a, b) => trailPath(free.trail, a, b, scrollY), 0, -free.tail);
+        hp = { x: free.x, y: free.y };
       }
 
-      paint(g, p, hp, view, dt, now, alpha, visible, inFree);
+      // El suelo de visibilidad no existe durante la intro (la oscuridad es total) y
+      // aparece con un fundido lento cuando la luz queda libre
+      if (mode === 'free') base = Math.min(1, base + dt / 1.5);
+      paint(g, p, hp, view, dt, now, alpha, visible, base);
 
-      const showHint = mode === 'scroll' && !inFree && Math.abs(s - restS) < 0.02;
+      const showHint = mode === 'free' && scrollY < window.innerHeight * 0.05;
       if (showHint !== hintShown) {
         hintShown = showHint;
         hintRef.current.style.opacity = showHint ? '1' : '0';
@@ -842,7 +859,11 @@ export default function LightHero() {
     raf = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(raf);
+      freeRef.current = false;
+      root.classList.remove('beam-cursor');
       window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerover', onOver);
+      window.removeEventListener('pointerout', onOut);
       window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
@@ -859,7 +880,6 @@ export default function LightHero() {
       pageRef.current?.letters.forEach((l) => { l.painted = -1; });
     },
     regenerate: () => measureRef.current?.(),
-    setHeight: () => { sectionRef.current.style.height = `${CONFIG.scrollScreens * 100}vh`; },
     getSeed: () => seedRef.current,
     newSeed: () => {
       seedRef.current = Math.floor(Math.random() * 1e9) + 1;
@@ -941,9 +961,8 @@ export default function LightHero() {
 
       <section
         id="hero"
-        ref={sectionRef}
         className="relative"
-        style={{ height: reduced ? '100vh' : `${CONFIG.scrollScreens * 100}vh` }}
+        style={{ height: '100vh' }}
       >
         <a
           href="#projects"
@@ -1042,6 +1061,9 @@ export default function LightHero() {
           )}
         </div>
       </section>
+
+      {/* Cursor de luz: solo con ratón y con animación; por encima de todo, también de la navegación */}
+      {!reduced && <div ref={dotRef} aria-hidden="true" className="beam-dot" />}
 
       {/* Grano: textura industrial apenas perceptible, sobre toda la página */}
       <div

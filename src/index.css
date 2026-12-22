@@ -228,3 +228,43 @@ html.lenis body {
 .hint-pulse {
   animation: hint-pulse 3.2s ease-in-out infinite;
 }
+
+/* Cursor de luz: con ratón el haz es el cursor y el del sistema desaparece */
+html.beam-cursor,
+html.beam-cursor * {
+  cursor: none !important;
+}
+
+.beam-dot {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 40;
+  width: 6px;
+  height: 6px;
+  margin: -3px 0 0 -3px;
+  border-radius: 9999px;
+  background: #ffd29a;
+  box-shadow: 0 0 8px 2px rgba(255, 170, 90, 0.5);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.3s;
+  will-change: transform;
+}
+
+/* Sobre algo que se puede pulsar aparece un anillo alrededor de la luz */
+.beam-dot::after {
+  content: '';
+  position: absolute;
+  inset: -9px;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 190, 120, 0.6);
+  opacity: 0;
+  transform: scale(0.4);
+  transition: opacity 0.25s, transform 0.25s;
+}
+
+.beam-dot.is-link::after {
+  opacity: 1;
+  transform: scale(1);
+}
