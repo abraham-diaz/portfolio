@@ -2,43 +2,6 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Animaciones personalizadas */
-@keyframes float {
-  0%, 100% {
-    transform: translateY(0px) rotate(0deg);
-  }
-  50% {
-    transform: translateY(-20px) rotate(5deg);
-  }
-}
-
-@keyframes float-slow {
-  0%, 100% {
-    transform: translateY(0px) rotate(0deg);
-  }
-  50% {
-    transform: translateY(-15px) rotate(-5deg);
-  }
-}
-
-.animate-float {
-  animation: float 3s ease-in-out infinite;
-}
-
-.animate-float-slow {
-  animation: float-slow 4s ease-in-out infinite;
-}
-
-.animate-float-delayed {
-  animation: float 3s ease-in-out infinite;
-  animation-delay: 0.5s;
-}
-
-.animate-float-delayed-2 {
-  animation: float-slow 3.5s ease-in-out infinite;
-  animation-delay: 1s;
-}
-
 /* ========================================
    Lenis Smooth Scroll Optimizations
    ======================================== */
@@ -69,32 +32,6 @@ html.lenis body {
 }
 
 /* ========================================
-   GPU Acceleration & Performance
-   ======================================== */
-
-@layer utilities {
-  /* Aceleración GPU para animaciones suaves */
-  .gpu-accelerated {
-    transform: translateZ(0);
-    will-change: transform;
-    backface-visibility: hidden;
-    perspective: 1000px;
-  }
-
-  /* Optimización para elementos con parallax */
-  .parallax-optimized {
-    transform: translateZ(0);
-    will-change: transform;
-  }
-
-  /* Optimización para elementos animados con Framer Motion */
-  .motion-optimized {
-    transform: translateZ(0);
-    will-change: opacity, transform;
-  }
-}
-
-/* ========================================
    Reduced Motion Support
    ======================================== */
 
@@ -115,44 +52,6 @@ html.lenis body {
   }
 }
 
-/* ========================================
-   Stacked Cards Effect
-   ======================================== */
-
-/* Asegurar que el sticky positioning funcione correctamente */
-.sticky {
-  position: -webkit-sticky;
-  position: sticky;
-}
-
-/* Optimización para el efecto de stacked cards */
-@layer components {
-  .stacked-card-container {
-    position: relative;
-    z-index: 1;
-  }
-
-  .stacked-card {
-    will-change: transform, opacity;
-    transform-origin: center top;
-  }
-}
-
-/* Mejoras visuales para las cards apiladas */
-@layer utilities {
-  .card-shadow-stacked {
-    box-shadow:
-      0 20px 25px -5px rgba(0, 0, 0, 0.1),
-      0 10px 10px -5px rgba(0, 0, 0, 0.04),
-      0 0 0 1px rgba(0, 0, 0, 0.05);
-  }
-
-  .card-shadow-stacked-hover {
-    box-shadow:
-      0 25px 50px -12px rgba(0, 0, 0, 0.25),
-      0 0 0 1px rgba(0, 0, 0, 0.05);
-  }
-}
 /* ========================================
    Luz del haz en el contenido
    ======================================== */

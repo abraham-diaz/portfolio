@@ -1,13 +1,8 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect } from 'react';
 import Lenis from 'lenis';
 
-/**
- * Hook para inicializar y manejar el lifecycle de Lenis smooth scroll
- * @returns {Lenis | null} Instancia de Lenis o null si no está inicializado
- */
+/** Scroll suave de toda la página con Lenis, mientras el componente esté montado. */
 export function useLenis() {
-  const lenisRef = useRef(null);
-
   // useLayoutEffect: su bucle se registra antes que el del haz (useEffect), así en
   // cada frame Lenis mueve primero el scroll y el haz lo lee ya actualizado; si
   // no, el haz va un frame por detrás del contenido y da tirones al hacer scroll
@@ -26,8 +21,6 @@ export function useLenis() {
       anchors: { immediate: window.matchMedia('(prefers-reduced-motion: reduce)').matches },
     });
 
-    lenisRef.current = lenis;
-
     // Añadir clase al HTML para estilos específicos de Lenis
     document.documentElement.classList.add('lenis');
 
@@ -45,9 +38,6 @@ export function useLenis() {
       cancelAnimationFrame(frame);
       lenis.destroy();
       document.documentElement.classList.remove('lenis');
-      lenisRef.current = null;
     };
   }, []);
-
-  return lenisRef.current;
 }
